@@ -294,6 +294,25 @@ class StateDB:
         )
         return {Path(str(row["local_path"])).resolve() for row in rows}
 
+    def assert_existing_files(self, dataset: str, output_dir: Path | None = None) -> None:
+        """Reject stale or external paths in copied download databases."""
+        expected_dir = (output_dir / dataset).resolve() if output_dir else None
+        rows = self.connection.execute(
+            "SELECT image_id, local_path FROM downloads "
+            "WHERE dataset=? AND status='done'", (dataset,)
+        )
+        for row in rows:
+            path = Path(str(row["local_path"] or ""))
+            if not path.is_file() or (
+                expected_dir is not None
+                and not path.resolve().is_relative_to(expected_dir)
+            ):
+                raise RuntimeError(
+                    f"{dataset}: downloaded image has a missing/stale SQLite "
+                    f"path for {row['image_id']}: {path}. "
+                    "Run scripts/migrate_legacy_dataset.py before download."
+                )
+
     def failed_count(self, dataset: str) -> int:
         row = self.connection.execute(
             "SELECT COUNT(*) AS count FROM downloads "
@@ -1171,6 +1190,15 @@ def register_manual_images(dataset: str, output_dir: Path, db: StateDB) -> int:
         resolved = path.resolve()
         if resolved in known_paths:
             continue
+        # A file named by stable_name() belongs to a previous downloader.
+        # Never silently invent a manual: ID for it: that would count it
+        # as another image and allow the same original to be downloaded twice.
+        if re.fullmatch(r".+-[0-9a-f]{12}\.jpg", path.name):
+            raise RuntimeError(
+                f"{dataset}: unregistered managed image {path}. "
+                "Restore/migrate download_state.sqlite3 or manifest.jsonl "
+                "with scripts/migrate_legacy_dataset.py before downloading."
+            )
         relative = path.relative_to(directory).as_posix()
         image_id = f"manual:{relative}"
         if dataset == "hagrid":
@@ -1330,6 +1358,21 @@ def run_dataset(
 ) -> None:
     target = args.limit_per_dataset
     if dataset == "hagrid":
+        # Old manually registered HaGRID images may have no gesture prefix.
+        # In that case the new per-gesture quotas cannot recognize them and
+        # would silently download duplicate images under gesture/... IDs.
+        classless = [
+            image_id for image_id in db.successful_ids("hagrid")
+            if not any(image_id.startswith(gesture + "/")
+                       for gesture in HAGRID_GESTURES)
+        ]
+        if classless:
+            raise RuntimeError(
+                f"hagrid: {len(classless)} legacy images have no gesture "
+                "prefix in their IDs (example: " + classless[0] + "). "
+                "Do not resume HaGRID until original class mapping is "
+                "restored in download_state.sqlite3 or manifest.jsonl."
+            )
         if args.skip_archive_probes:
             raise RuntimeError("remote ZIP probe skipped by --skip-archive-probes")
         download_hagrid(args, db, output_dir)
@@ -1432,6 +1475,7 @@ def main() -> int:
                 args.request_timeout,
             )
         for dataset in args.datasets:
+            db.assert_existing_files(dataset, output_dir)
             register_manual_images(dataset, output_dir, db)
             if dataset == "hagrid":
                 before = hagrid_selected_success_count(

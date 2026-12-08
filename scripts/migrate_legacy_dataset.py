@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Safely migrate an old SVOA download directory without re-downloading images.
+
+Run from repository root, for example:
+    python scripts/migrate_legacy_dataset.py \
+        --from-download /old/dataset/downloaded_images_v2 \
+        --to-download ./downloaded_images_v2
+
+Nothing is written until --apply is supplied. The original source is never
+removed. The download SQLite database or manifest is the preferred source of
+image IDs; filename-only recovery requires a verified SHA-256 suffix match.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    from .download_svoa_images import (
+        DATASETS, HAGRID_GESTURES, IMAGE_SUFFIXES, StateDB, stable_name,
+    )
+except ImportError:
+    from download_svoa_images import (
+        DATASETS, HAGRID_GESTURES, IMAGE_SUFFIXES, StateDB, stable_name,
+    )
+
+
+MANAGED_NAME = re.compile(r"^(?P<readable>.+)-[0-9a-f]{12}\.jpg$")
+AUXILIARY = ("_cache", "swig_annotations", "hagrid_annotations")
+
+
+def verify_recovered_id(dataset: str, filename: str) -> str | None:
+    """Recover only IDs that reproduce the full 12-hex filename hash.
+
+    This is a conservative fallback, not an inverse of stable_name: truncated
+    or ambiguously flattened filenames cannot always be reconstructed.
+    """
+    match = MANAGED_NAME.fullmatch(filename)
+    if not match:
+        return None
+    readable = match.group("readable")
+    candidates = [readable]
+    if dataset == "swig" and readable.startswith("images_512_"):
+        candidates.append("images_512/" + readable[len("images_512_"):])
+    if dataset == "easyportrait" and readable.startswith("images_train_"):
+        candidates.append("images/train/" + readable[len("images_train_"):])
+    if dataset == "widerface" and readable.startswith("WIDER_train_images_"):
+        tail = readable[len("WIDER_train_images_"):]
+        category = re.match(r"(\d+--[^_]+)_(.+)", tail)
+        if category:
+            candidates.append(
+                "WIDER_train/images/" + category.group(1) + "/" +
+                category.group(2)
+            )
+    if dataset == "hagrid":
+        for gesture in HAGRID_GESTURES:
+            if readable.startswith(gesture + "_"):
+                candidates.append(gesture + "/" + readable[len(gesture) + 1:])
+    matches = [
+        candidate for candidate in dict.fromkeys(candidates)
+        if stable_name(dataset, candidate) == filename
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def load_download_records(source: Path):
+    records: dict[tuple[str, str], dict] = {}
+    meta: dict[str, str] = {}
+    db_path = source / "download_state.sqlite3"
+    if db_path.is_file():
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+            db.row_factory = sqlite3.Row
+            for row in db.execute("SELECT * FROM downloads"):
+                data = dict(row)
+                records[(data["dataset"], data["image_id"])] = data
+            meta = dict(db.execute("SELECT key,value FROM metadata"))
+    manifest = source / "manifest.jsonl"
+    if manifest.is_file():
+        with manifest.open(encoding="utf-8") as stream:
+            for lineno, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                dataset = entry.get("dataset")
+                image_id = entry.get("image_id")
+                if dataset not in DATASETS or not isinstance(image_id, str):
+                    raise ValueError(f"{manifest}:{lineno}: invalid dataset or image_id")
+                key = (dataset, image_id)
+                if key not in records:
+                    records[key] = {
+                        "dataset": dataset, "image_id": image_id,
+                        "source_ref": entry.get("source_ref", "legacy://manifest"),
+                        "local_path": entry.get("image"),
+                        "width": entry.get("width"), "height": entry.get("height"),
+                        "status": "done", "attempts": 1, "last_error": None,
+                        "created_at": None, "updated_at": None,
+                    }
+    return records, meta
+
+
+def expected_source_file(source: Path, row: dict) -> Path:
+    dataset, image_id = row["dataset"], row["image_id"]
+    local = str(row.get("local_path") or "").replace("\\", "/")
+    original_name = local.rsplit("/", 1)[-1]
+    # The canonical name takes priority over stale Windows or Linux absolute
+    # paths stored in the old SQLite database.
+    canonical = source / dataset / stable_name(dataset, image_id)
+    if canonical.is_file():
+        return canonical
+    if original_name:
+        alternative = source / dataset / original_name
+        if alternative.is_file():
+            return alternative
+    return canonical
+
+
+def inventory(source: Path, records: dict):
+    """Match every existing JPEG to exactly one historical identity."""
+    files = []
+    unidentified = []
+    reverse: dict[Path, tuple[str, str]] = {}
+    missing = []
+    unclassified_hagrid = []
+
+    for key, row in records.items():
+        if row.get("status") != "done":
+            continue
+        path = expected_source_file(source, row)
+        if not path.is_file():
+            missing.append(f"{key[0]}:{key[1]}")
+            continue
+        if path in reverse and reverse[path] != key:
+            raise RuntimeError(f"two IDs point at the same image: {path}")
+        reverse[path] = key
+
+    for dataset in DATASETS:
+        root = source / dataset
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            key = reverse.get(path)
+            if key is None:
+                recovered = verify_recovered_id(dataset, path.name)
+                if recovered is not None:
+                    key = (dataset, recovered)
+                    if key in records and records[key].get("status") == "done":
+                        unidentified.append(str(path))
+                        continue
+                    records[key] = {
+                        "dataset": dataset, "image_id": recovered,
+                        "source_ref": "legacy://verified-filename",
+                        "local_path": str(path),
+                        "width": None, "height": None,
+                        "status": "done", "attempts": 1, "last_error": None,
+                        "created_at": None, "updated_at": None,
+                    }
+                else:
+                    unidentified.append(str(path))
+                    continue
+            row = records[key]
+            if dataset == "hagrid" and not any(
+                row["image_id"].startswith(f"{gesture}/")
+                for gesture in HAGRID_GESTURES
+            ):
+                unclassified_hagrid.append(row["image_id"])
+            files.append((path, key, row, path.relative_to(source)))
+    return files, missing, unidentified, unclassified_hagrid
+
+
+def same_file_content(source: Path, dest: Path) -> bool:
+    if source.samefile(dest):
+        return True
+    if source.stat().st_size != dest.stat().st_size:
+        return False
+    def digest(path):
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(block)
+        return h.digest()
+    return digest(source) == digest(dest)
+
+
+def transfer(source: Path, destination: Path, method: str, apply: bool):
+    if source.resolve() == destination.resolve():
+        return "same"
+    if destination.exists():
+        if not same_file_content(source, destination):
+            raise RuntimeError(f"conflicting destination (not identical): {destination}")
+        return "existing"
+    if not apply:
+        return "planned"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".migration-part")
+    if temporary.exists():
+        temporary.unlink()
+    try:
+        if method == "hardlink":
+            try:
+                os.link(source, temporary)
+            except OSError:
+                shutil.copy2(source, temporary)
+        else:
+            shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return "created"
+
+
+def transfer_tree(source: Path, destination: Path, method: str, apply: bool,
+                  skip: frozenset[str] = frozenset()):
+    count = 0
+    if not source.is_dir():
+        return count
+    for path in source.rglob("*"):
+        if not path.is_file() or path.name in skip:
+            continue
+        transfer(path, destination / path.relative_to(source), method, apply)
+        count += 1
+    return count
+
+
+def backup_database(path: Path):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = path.with_name(path.name + "." + stamp + ".bak")
+    with sqlite3.connect(path) as old, sqlite3.connect(backup) as new:
+        old.backup(new)
+    return backup
+
+
+def merge_download_state(destination: Path, rows: list[dict], meta: dict):
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / "download_state.sqlite3"
+    if path.exists():
+        print(f"Backing up destination SQLite: {backup_database(path)}")
+    db = StateDB(path)
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        with db.connection:
+            for row in rows:
+                db.connection.execute(
+                    """
+                    INSERT INTO downloads(
+                        dataset,image_id,source_ref,local_path,width,height,
+                        status,attempts,last_error,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(dataset,image_id) DO UPDATE SET
+                        source_ref=CASE WHEN excluded.status='done'
+                            THEN excluded.source_ref ELSE downloads.source_ref END,
+                        local_path=CASE WHEN excluded.status='done'
+                            THEN excluded.local_path ELSE downloads.local_path END,
+                        width=COALESCE(excluded.width,downloads.width),
+                        height=COALESCE(excluded.height,downloads.height),
+                        status=CASE WHEN excluded.status='done'
+                            THEN 'done' ELSE downloads.status END,
+                        attempts=MAX(downloads.attempts,excluded.attempts),
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        row["dataset"], row["image_id"], row["source_ref"],
+                        row.get("local_path"), row.get("width"), row.get("height"),
+                        row["status"], row.get("attempts") or 1,
+                        row.get("last_error"), row.get("created_at") or now,
+                        row.get("updated_at") or now,
+                    ),
+                )
+            for key, value in meta.items():
+                previous = db.connection.execute(
+                    "SELECT value FROM metadata WHERE key=?", (key,)
+                ).fetchone()
+                if previous is not None and key.endswith(".next_offset"):
+                    value = str(max(int(value), int(previous["value"])))
+                db.connection.execute(
+                    "INSERT INTO metadata(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, value),
+                )
+        db.export_manifest(destination / "manifest.jsonl")
+    finally:
+        db.close()
+
+
+def work_cache_relative(value: str | None):
+    if not value:
+        return None
+    normalized = str(value).replace("\\", "/")
+    marker = "/cache/"
+    if marker not in normalized:
+        if normalized.startswith("cache/"):
+            return Path(normalized)
+        return None
+    return Path("cache") / normalized.split(marker, 1)[1]
+
+
+def migrate_work(source: Path, destination: Path, images: dict,
+                 original_images: dict, method: str, apply: bool):
+    """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
+    if not source.is_dir():
+        raise ValueError(f"work directory missing: {source}")
+    db_source = source / "state.sqlite3"
+    if not db_source.is_file():
+        raise ValueError(f"VLM state missing: {db_source}")
+    counts = Counter()
+    with sqlite3.connect(f"file:{db_source}?mode=ro", uri=True) as db:
+        state_rows = list(db.execute(
+            "SELECT dataset,image_id,source_image,original_path,"
+            "normalized_path,status FROM items"
+        ))
+    for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
+        key = (dataset, image_id)
+        if key not in images:
+            counts["unmatched_teacher_items"] += 1
+        rel = work_cache_relative(normalized_path)
+        if status != "done":
+            continue
+        if rel is None:
+            counts["unrecoverable_teacher_rows"] += 1
+            continue
+        if (source / rel).is_file() or (destination / rel).is_file():
+            counts["present_normalized_cache"] += 1
+        elif key in original_images and original_images[key].is_file():
+            counts["rebuild_normalized_locally"] += 1
+        else:
+            counts["unrecoverable_teacher_rows"] += 1
+    counts["teacher_rows"] = len(state_rows)
+    target_db = destination / "state.sqlite3"
+    if target_db.is_file() and target_db.resolve() != db_source.resolve():
+        with sqlite3.connect(target_db) as check:
+            table = check.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name='items'"
+            ).fetchone()[0]
+            if table:
+                counts["target_state_conflict"] = check.execute(
+                    "SELECT COUNT(*) FROM items"
+                ).fetchone()[0]
+    if not apply:
+        return dict(counts)
+    if counts["unrecoverable_teacher_rows"]:
+        raise RuntimeError(
+            "VLM cache cannot be recovered for "
+            f"{counts['unrecoverable_teacher_rows']} rows; "
+            "transfer normalized cache files or omit --from-work."
+        )
+
+    destination.mkdir(parents=True, exist_ok=True)
+    target_db = destination / "state.sqlite3"
+    if target_db.is_file() and target_db.resolve() != db_source.resolve():
+        with sqlite3.connect(target_db) as check:
+            if check.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'"
+            ).fetchone()[0] and check.execute(
+                "SELECT COUNT(*) FROM items"
+            ).fetchone()[0]:
+                raise RuntimeError(
+                    f"{target_db}: target VLM database already contains rows; "
+                    "merge manually rather than overwrite."
+                )
+    transfer_tree(
+        source, destination, method, True,
+        frozenset({"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", ".env"}),
+    )
+    if target_db.resolve() == db_source.resolve():
+        print(f"Backing up VLM SQLite: {backup_database(target_db)}")
+    else:
+        with sqlite3.connect(db_source) as prior, sqlite3.connect(target_db) as new:
+            prior.backup(new)
+
+    try:
+        from .prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
+    except ImportError:
+        from prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
+
+    with sqlite3.connect(target_db) as db:
+        for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
+            key = (dataset, image_id)
+            source_image = str(images.get(key, source_image))
+            original_rel = work_cache_relative(original_path)
+            normalized_rel = work_cache_relative(normalized_path)
+            new_original = str(destination / original_rel) if original_rel else None
+            new_normalized = str(destination / normalized_rel) if normalized_rel else None
+            normalized_hash = None
+            if status == "done" and new_normalized:
+                norm_file = Path(new_normalized)
+                if not norm_file.is_file():
+                    normalize_image(
+                        Path(source_image), norm_file, DEFAULT_SIZE,
+                    )
+                    hasher = hashlib.sha256()
+                    with norm_file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            hasher.update(chunk)
+                    normalized_hash = hasher.hexdigest()
+            if normalized_hash:
+                db.execute(
+                    "UPDATE items SET source_image=?,original_path=?,"
+                    "normalized_path=?,normalized_sha256=? "
+                    "WHERE dataset=? AND image_id=?",
+                    (source_image, new_original, new_normalized,
+                     normalized_hash, dataset, image_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE items SET source_image=?,original_path=?,normalized_path=? "
+                    "WHERE dataset=? AND image_id=?",
+                    (source_image, new_original, new_normalized, dataset, image_id),
+                )
+        db.commit()
+    return dict(counts)
+
+
+def run(args) -> dict:
+    source = args.from_download.expanduser().resolve()
+    dest = args.to_download.expanduser().resolve()
+    if not source.is_dir():
+        raise ValueError(f"source download folder does not exist: {source}")
+    records, metadata = load_download_records(source)
+    files, missing, unmatched, unclassified = inventory(source, records)
+    count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
+    report = {
+        "from_download": str(source), "to_download": str(dest),
+        "download_state_found": (source / "download_state.sqlite3").is_file(),
+        "manifest_found": (source / "manifest.jsonl").is_file(),
+        "verified_images": len(files), "by_dataset": count_by_dataset,
+        "missing_registered_images": len(missing),
+        "unidentified_images": len(unmatched),
+        "unclassified_hagrid_images": len(unclassified),
+        "samples": {
+            "missing": missing[:8],
+            "unidentified": unmatched[:8],
+            "unclassified_hagrid": unclassified[:8],
+        },
+        "work": None, "applied": False,
+    }
+    image_paths = {
+        key: dest / relative for _, key, _, relative in files
+    }
+    original_images = {key: path for path, key, _, _ in files}
+    if args.from_work:
+        report["work"] = migrate_work(
+            args.from_work.expanduser().resolve(),
+            args.to_work.expanduser().resolve(), image_paths,
+            original_images, args.method, False,
+        )
+    if (report["work"] or {}).get("target_state_conflict"):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise RuntimeError("destination VLM state already has data; refusing to overwrite")
+    if (report["work"] or {}).get("unrecoverable_teacher_rows"):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise RuntimeError("unrecoverable VLM cache rows; supply the original normalized cache")
+    if missing or unmatched or unclassified:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise RuntimeError(
+            "Unsafe migration: missing, unidentifiable, or unclassified "
+            "HaGRID images. Supply the original download_state.sqlite3/"
+            "manifest.jsonl or restore the files. Nothing was changed."
+        )
+    if not files:
+        raise RuntimeError("no image files found to migrate; verify the source path")
+    if not args.apply:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return report
+
+    # Transfer all files before claiming successful downloads in SQLite.
+    for source_file, key, row, relative in files:
+        transfer(source_file, dest / relative, args.method, True)
+    for folder in AUXILIARY:
+        transfer_tree(source / folder, dest / folder, args.method, True)
+    updated_rows = []
+    for key, row in records.items():
+        copy = dict(row)
+        if row.get("status") == "done":
+            copy["local_path"] = str(image_paths[key].resolve())
+        updated_rows.append(copy)
+    merge_download_state(dest, updated_rows, metadata)
+    if args.from_work:
+        report["work"] = migrate_work(
+            args.from_work.expanduser().resolve(),
+            args.to_work.expanduser().resolve(), image_paths,
+            original_images, args.method, True,
+        )
+    report["applied"] = True
+    (dest / "migration_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--from-download", type=Path, required=True)
+    parser.add_argument("--to-download", type=Path, default=Path("downloaded_images_v2"))
+    parser.add_argument("--from-work", type=Path)
+    parser.add_argument("--to-work", type=Path, default=Path("svoa_work_v2"))
+    parser.add_argument("--method", choices=("copy", "hardlink"), default="hardlink")
+    parser.add_argument("--apply", action="store_true", help="commit after safe dry run")
+    args = parser.parse_args()
+    try:
+        run(args)
+    except (ValueError, RuntimeError, sqlite3.Error) as exc:
+        print(f"MIGRATION BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
