@@ -615,16 +615,90 @@ def run(args) -> dict:
     return report
 
 
+def resolve_directories(args):
+    """Select the legacy layout based on actual files, not empty placeholders."""
+    if args.from_root is None and args.from_download is None:
+        raise ValueError("specify --from-root or --from-download")
+    if args.from_root is not None:
+        old_root = args.from_root.expanduser().resolve()
+        if not old_root.is_dir():
+            raise ValueError(f"old dataset folder does not exist: {old_root}")
+        if args.from_download is None:
+            candidates = [
+                old_root / "downloaded_images_v2",
+                old_root / "downloaded_images",
+            ]
+            viable = []
+            for folder in candidates:
+                if not folder.is_dir():
+                    continue
+                count = sum(
+                    1 for dataset in DATASETS
+                    for p in (folder / dataset).glob("*")
+                    if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+                )
+                has_db = (folder / "download_state.sqlite3").is_file()
+                has_manifest = (folder / "manifest.jsonl").is_file()
+                if count or has_db or has_manifest:
+                    viable.append((folder, count, has_db, has_manifest))
+            if len(viable) > 1:
+                raise ValueError(
+                    "both downloaded_images and downloaded_images_v2 contain "
+                    "data; choose one explicitly with --from-download"
+                )
+            if not viable:
+                raise ValueError(
+                    f"no image data or download SQLite found under {old_root}; "
+                    "use --from-download to select the actual source"
+                )
+            args.from_download = viable[0][0]
+        if args.from_work is None and not args.skip_work:
+            possible = [
+                old_root / "svoa_work",
+                old_root / "svoa_work_v2",
+            ]
+            existing = [p for p in possible if (p / "state.sqlite3").is_file()]
+            if len(existing) > 1:
+                raise ValueError(
+                    "two VLM work databases exist; select --from-work explicitly "
+                    "or pass --skip-work"
+                )
+            if existing:
+                args.from_work = existing[0]
+    if args.skip_work and args.from_work is not None:
+        raise ValueError("--skip-work is incompatible with --from-work")
+    if args.to_download is None:
+        new_root = args.to_root or Path(".")
+        args.to_download = new_root / "downloaded_images_v2"
+    if args.to_work is None:
+        new_root = args.to_root or Path(".")
+        args.to_work = new_root / "svoa_work_v2"
+    return args
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-download", type=Path, required=True)
-    parser.add_argument("--to-download", type=Path, default=Path("downloaded_images_v2"))
+    parser.add_argument(
+        "--from-root", type=Path,
+        help="old dataset/ folder; auto-detect downloaded_images[_v2] and svoa_work",
+    )
+    parser.add_argument(
+        "--to-root", type=Path,
+        help="new florence2-svoa repo folder (defaults to current directory)",
+    )
+    parser.add_argument("--from-download", type=Path)
+    parser.add_argument("--to-download", type=Path)
     parser.add_argument("--from-work", type=Path)
-    parser.add_argument("--to-work", type=Path, default=Path("svoa_work_v2"))
+    parser.add_argument("--to-work", type=Path)
+    parser.add_argument(
+        "--skip-work", action="store_true",
+        help="only migrate downloads; leave the VLM cache in its old location",
+    )
     parser.add_argument("--method", choices=("move", "copy", "hardlink"), default="move")
     parser.add_argument("--apply", action="store_true", help="commit after safe dry run")
     args = parser.parse_args()
     try:
+        args = resolve_directories(args)
         run(args)
     except (ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"MIGRATION BLOCKED: {exc}", file=sys.stderr)
