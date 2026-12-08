@@ -104,13 +104,15 @@ def migrate(old_root: Path, new_root: Path, dry_run: bool = False,
     if dry_run:
         print("\nDRY RUN: no files were moved or deleted.", flush=True)
         return preview
-    args.apply = True
-    result = run(args)
+    # Transfer optional model/config files while the old downloader SQLite
+    # still exists. If an extra fails, the whole move remains resumable.
     for source, target in extra:
         if source.is_dir():
             transfer_tree(source, target, "move", True)
         elif source.is_file():
             transfer(source, target, "move", True)
+    args.apply = True
+    result = run(args)
     report = args.to_download / "migration_report.json"
     if report.is_file():
         record = json.loads(report.read_text(encoding="utf-8"))
