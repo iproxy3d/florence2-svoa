@@ -6,13 +6,13 @@ Run from repository root, for example:
         --from-download /old/dataset/downloaded_images_v2 \
         --to-download ./downloaded_images_v2
 
-Nothing is written until --apply is supplied. The original source is never
-removed. The download SQLite database or manifest is the preferred source of
+Nothing is written until --apply is supplied. In --method move, source files are removed individually after transfer. The download SQLite database or manifest is the preferred source of
 image IDs; filename-only recovery requires a verified SHA-256 suffix match.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -124,60 +124,90 @@ def expected_source_file(source: Path, row: dict) -> Path:
     return canonical
 
 
-def inventory(source: Path, records: dict):
-    """Match every existing JPEG to exactly one historical identity."""
-    files = []
-    unidentified = []
-    reverse: dict[Path, tuple[str, str]] = {}
-    missing = []
-    unclassified_hagrid = []
+def inventory(source: Path, records: dict, destination: Path | None = None):
+    """Match original IDs across old and new folders, including interrupted moves.
+
+    Source SQLite remains in place until completion. If a move was interrupted
+    after os.rename but before updating SQLite, the destination file is still
+    matched to that SQLite identity on the next invocation.
+    """
+    destination = destination or source
+    files: dict[tuple[str, str], tuple] = {}
+    seen_paths: set[Path] = set()
+    missing: list[str] = []
+    unidentified: list[str] = []
+    unclassified_hagrid: list[str] = []
 
     for key, row in records.items():
         if row.get("status") != "done":
             continue
-        path = expected_source_file(source, row)
-        if not path.is_file():
+        old_file = expected_source_file(source, row)
+        new_file = expected_source_file(destination, row)
+        old_exists, new_exists = old_file.is_file(), new_file.is_file()
+        if old_exists and new_exists and old_file != new_file:
+            if not same_file_content(old_file, new_file):
+                raise RuntimeError(
+                    f"same image ID has different source and target content: {key}"
+                )
+        if not old_exists and not new_exists:
             missing.append(f"{key[0]}:{key[1]}")
             continue
-        if path in reverse and reverse[path] != key:
-            raise RuntimeError(f"two IDs point at the same image: {path}")
-        reverse[path] = key
+        chosen = old_file if old_exists else new_file
+        base = source if old_exists else destination
+        seen_paths.add(chosen)
+        if old_exists and new_exists:
+            seen_paths.add(new_file)
+        files[key] = (chosen, key, row, chosen.relative_to(base))
 
-    for dataset in DATASETS:
-        root = source / dataset
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+    roots = [source]
+    if source != destination:
+        roots.append(destination)
+    for base in roots:
+        for dataset in DATASETS:
+            folder = base / dataset
+            if not folder.is_dir():
                 continue
-            key = reverse.get(path)
-            if key is None:
-                recovered = verify_recovered_id(dataset, path.name)
-                if recovered is not None:
-                    key = (dataset, recovered)
-                    if key in records and records[key].get("status") == "done":
-                        unidentified.append(str(path))
-                        continue
-                    records[key] = {
-                        "dataset": dataset, "image_id": recovered,
-                        "source_ref": "legacy://verified-filename",
-                        "local_path": str(path),
-                        "width": None, "height": None,
-                        "status": "done", "attempts": 1, "last_error": None,
-                        "created_at": None, "updated_at": None,
-                    }
-                else:
+            for path in sorted(folder.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                    continue
+                if path in seen_paths:
+                    continue
+                image_id = verify_recovered_id(dataset, path.name)
+                if image_id is None:
                     unidentified.append(str(path))
                     continue
-            row = records[key]
-            if dataset == "hagrid" and not any(
-                row["image_id"].startswith(f"{gesture}/")
-                for gesture in HAGRID_GESTURES
-            ):
-                unclassified_hagrid.append(row["image_id"])
-            files.append((path, key, row, path.relative_to(source)))
-    return files, missing, unidentified, unclassified_hagrid
+                key = (dataset, image_id)
+                if key in files:
+                    other = files[key][0]
+                    if not same_file_content(other, path):
+                        raise RuntimeError(
+                            f"duplicate image ID has different content: {key}"
+                        )
+                    seen_paths.add(path)
+                    # Preserve the source copy as the one that must be moved.
+                    if base == source:
+                        files[key] = (path, key, files[key][2], path.relative_to(base))
+                    continue
+                if key in records and records[key].get("status") == "done":
+                    unidentified.append(str(path))
+                    continue
+                records[key] = {
+                    "dataset": dataset, "image_id": image_id,
+                    "source_ref": "legacy://verified-filename",
+                    "local_path": str(path),
+                    "width": None, "height": None,
+                    "status": "done", "attempts": 1, "last_error": None,
+                    "created_at": None, "updated_at": None,
+                }
+                files[key] = (path, key, records[key], path.relative_to(base))
+                seen_paths.add(path)
 
+    for dataset, image_id in files:
+        if dataset == "hagrid" and not any(
+            image_id.startswith(f"{gesture}/") for gesture in HAGRID_GESTURES
+        ):
+            unclassified_hagrid.append(image_id)
+    return list(files.values()), missing, unidentified, unclassified_hagrid
 
 def same_file_content(source: Path, dest: Path) -> bool:
     if source.samefile(dest):
@@ -194,18 +224,46 @@ def same_file_content(source: Path, dest: Path) -> bool:
 
 
 def transfer(source: Path, destination: Path, method: str, apply: bool):
+    """Move source immediately. Atomic rename uses no extra image storage.
+
+    When the two folders are on different filesystems, copy *one* file to a
+    temporary destination, verify its SHA-256, atomically install it and only
+    then remove the source. Thus extra space is bounded by the largest single
+    image rather than the size of the dataset.
+    """
     if source.resolve() == destination.resolve():
         return "same"
     if destination.exists():
         if not same_file_content(source, destination):
             raise RuntimeError(f"conflicting destination (not identical): {destination}")
+        if apply and method == "move":
+            source.unlink()
+            return "deduplicated"
         return "existing"
     if not apply:
         return "planned"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if method == "move":
+        if source.stat().st_dev == destination.parent.stat().st_dev:
+            os.rename(source, destination)
+            return "moved"
+        # Cross-device: at most one temporary file is needed.
+        temporary = destination.with_name(destination.name + ".migration-part")
+        try:
+            with source.open("rb") as src, temporary.open("wb") as target:
+                shutil.copyfileobj(src, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            shutil.copystat(source, temporary)
+            if not same_file_content(source, temporary):
+                raise RuntimeError(f"file verification failed: {source}")
+            os.replace(temporary, destination)
+            source.unlink()
+            return "moved-cross-device"
+        finally:
+            temporary.unlink(missing_ok=True)
+
     temporary = destination.with_name(destination.name + ".migration-part")
-    if temporary.exists():
-        temporary.unlink()
     try:
         if method == "hardlink":
             try:
@@ -219,7 +277,6 @@ def transfer(source: Path, destination: Path, method: str, apply: bool):
         temporary.unlink(missing_ok=True)
         raise
     return "created"
-
 
 def transfer_tree(source: Path, destination: Path, method: str, apply: bool,
                   skip: frozenset[str] = frozenset()):
