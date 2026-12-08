@@ -363,6 +363,25 @@ def work_cache_relative(value: str | None):
     return Path("cache") / normalized.split(marker, 1)[1]
 
 
+def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
+    """Allow resuming a partial VLM migration only when labels match exactly."""
+    fields = (
+        "item_key", "dataset", "image_id", "status",
+        "subject", "action", "object", "adjuncts",
+        "teacher_model", "prompt_version", "raw_response",
+    )
+    with sqlite3.connect(source_db) as source, sqlite3.connect(target_db) as target:
+        def columns(conn):
+            return {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+        common = [field for field in fields
+                  if field in columns(source) and field in columns(target)]
+        if "dataset" not in common or "image_id" not in common:
+            return False
+        projection = ", ".join(common)
+        sql = f"SELECT {projection} FROM items ORDER BY dataset,image_id"
+        return list(source.execute(sql)) == list(target.execute(sql))
+
+
 def migrate_work(source: Path, destination: Path, images: dict,
                  original_images: dict, method: str, apply: bool):
     """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
@@ -402,9 +421,11 @@ def migrate_work(source: Path, destination: Path, images: dict,
                 "WHERE type='table' AND name='items'"
             ).fetchone()[0]
             if table:
-                counts["target_state_conflict"] = check.execute(
-                    "SELECT COUNT(*) FROM items"
-                ).fetchone()[0]
+                existing = check.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                if existing and not same_teacher_labels(db_source, target_db):
+                    counts["target_state_conflict"] = existing
+                elif existing:
+                    counts["resumable_teacher_rows"] = existing
     if not apply:
         return dict(counts)
     if counts["unrecoverable_teacher_rows"]:
@@ -422,7 +443,7 @@ def migrate_work(source: Path, destination: Path, images: dict,
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'"
             ).fetchone()[0] and check.execute(
                 "SELECT COUNT(*) FROM items"
-            ).fetchone()[0]:
+            ).fetchone()[0] and not same_teacher_labels(db_source, target_db):
                 raise RuntimeError(
                     f"{target_db}: target VLM database already contains rows; "
                     "merge manually rather than overwrite."
