@@ -128,6 +128,9 @@ def hagrid_gesture_metadata(work_dir: Path | None) -> dict[str, str]:
     if not db_file.is_file():
         return gestures
     with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as db:
+        fields = {column[1] for column in db.execute("PRAGMA table_info(items)")}
+        if "source_metadata_json" not in fields:
+            return gestures
         for image_id, metadata in db.execute(
             "SELECT image_id,source_metadata_json FROM items WHERE dataset='hagrid'"
         ):
