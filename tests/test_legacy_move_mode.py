@@ -274,7 +274,7 @@ class MoveMigrationTest(unittest.TestCase):
 
             def fail_after_database_created(*call_args):
                 result = migrate_work(*call_args)
-                if call_args[-1]:
+                if call_args[-2]:
                     raise RuntimeError("interrupted after work SQLite")
                 return result
 
