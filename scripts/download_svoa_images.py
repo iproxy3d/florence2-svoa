@@ -294,15 +294,19 @@ class StateDB:
         )
         return {Path(str(row["local_path"])).resolve() for row in rows}
 
-    def assert_existing_files(self, dataset: str) -> None:
-        """Fail closed if copied SQLite still contains old absolute paths."""
+    def assert_existing_files(self, dataset: str, output_dir: Path | None = None) -> None:
+        """Reject stale or external paths in copied download databases."""
+        expected_dir = (output_dir / dataset).resolve() if output_dir else None
         rows = self.connection.execute(
             "SELECT image_id, local_path FROM downloads "
             "WHERE dataset=? AND status='done'", (dataset,)
         )
         for row in rows:
             path = Path(str(row["local_path"] or ""))
-            if not path.is_file():
+            if not path.is_file() or (
+                expected_dir is not None
+                and not path.resolve().is_relative_to(expected_dir)
+            ):
                 raise RuntimeError(
                     f"{dataset}: downloaded image has a missing/stale SQLite "
                     f"path for {row['image_id']}: {path}. "
@@ -1471,7 +1475,7 @@ def main() -> int:
                 args.request_timeout,
             )
         for dataset in args.datasets:
-            db.assert_existing_files(dataset)
+            db.assert_existing_files(dataset, output_dir)
             register_manual_images(dataset, output_dir, db)
             if dataset == "hagrid":
                 before = hagrid_selected_success_count(
