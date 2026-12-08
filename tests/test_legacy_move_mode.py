@@ -2,6 +2,7 @@
 import sqlite3
 import tempfile
 import unittest
+import errno
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from scripts.download_svoa_images import DownloadedImage, StateDB, stable_name
-from scripts.migrate_legacy_dataset import run, transfer
+from scripts.migrate_legacy_dataset import run, transfer, resolve_directories
 
 
 def options(source, dest, **extra):
@@ -168,6 +169,56 @@ class MoveMigrationTest(unittest.TestCase):
                 self.assertEqual(db.successful_ids("gqa"), {"00538"})
             finally:
                 db.close()
+
+    def test_old_root_detects_downloads_and_vlm_work(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            old_root, new_root = root / "old_dataset", root / "new_repo"
+            image(old_root / "downloaded_images", "gqa", "12")
+            (old_root / "svoa_work").mkdir(parents=True)
+            with sqlite3.connect(old_root / "svoa_work" / "state.sqlite3") as db:
+                db.execute("CREATE TABLE items(dataset TEXT, image_id TEXT)")
+            args = SimpleNamespace(
+                from_root=old_root, to_root=new_root,
+                from_download=None, to_download=None,
+                from_work=None, to_work=None, skip_work=False,
+            )
+            found = resolve_directories(args)
+            self.assertEqual(found.from_download, old_root / "downloaded_images")
+            self.assertEqual(found.to_download, new_root / "downloaded_images_v2")
+            self.assertEqual(found.from_work, old_root / "svoa_work")
+            self.assertEqual(found.to_work, new_root / "svoa_work_v2")
+
+    def test_root_detection_rejects_two_legacy_download_roots(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            image(root / "downloaded_images", "gqa", "12")
+            image(root / "downloaded_images_v2", "swig", "person.jpg")
+            args = SimpleNamespace(
+                from_root=root, to_root=root / "repo",
+                from_download=None, to_download=None,
+                from_work=None, to_work=None, skip_work=True,
+            )
+            with self.assertRaisesRegex(ValueError, "both downloaded_images"):
+                resolve_directories(args)
+
+    def test_cross_device_fallback_verifies_then_deletes_source(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            old, new = root / "old.jpg", root / "new.jpg"
+            Image.new("RGB", (32, 24), "yellow").save(old)
+            content = old.read_bytes()
+            # Simulate bind-mounted paths that report the same device but
+            # reject rename with EXDEV.
+            with patch(
+                "scripts.migrate_legacy_dataset.os.rename",
+                side_effect=OSError(errno.EXDEV, "cross-device link"),
+            ):
+                result = transfer(old, new, "move", apply=True)
+            self.assertEqual(result, "moved-cross-device")
+            self.assertFalse(old.exists())
+            self.assertEqual(new.read_bytes(), content)
+            self.assertFalse(new.with_name("new.jpg.migration-part").exists())
 
     def test_move_teacher_state_and_cache_without_api_calls(self):
         with tempfile.TemporaryDirectory() as raw:
