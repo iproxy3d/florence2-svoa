@@ -469,8 +469,9 @@ def work_cache_relative(value: str | None):
     return Path("cache") / normalized.split(marker, 1)[1]
 
 
-def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
-    """Allow resuming a partial VLM migration only when labels match exactly."""
+def same_teacher_labels(source_db: Path, target_db: Path, id_remap=None) -> bool:
+    """Compare VLM labels, allowing deliberate HaGRID ID remapping on resume."""
+    id_remap = id_remap or {}
     fields = (
         "item_key", "dataset", "image_id", "status",
         "subject", "action", "object", "adjuncts",
@@ -484,13 +485,60 @@ def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
         if "dataset" not in common or "image_id" not in common:
             return False
         projection = ", ".join(common)
-        sql = f"SELECT {projection} FROM items ORDER BY dataset,image_id"
-        return list(source.execute(sql)) == list(target.execute(sql))
+        sql = f"SELECT {projection} FROM items"
+        orig_rows = [list(row) for row in source.execute(sql)]
+        target_rows = [tuple(row) for row in target.execute(sql)]
+        for row in orig_rows:
+            dataset = row[common.index("dataset")]
+            image_id = row[common.index("image_id")]
+            replacement = id_remap.get((dataset, image_id))
+            if replacement:
+                row[common.index("image_id")] = replacement
+                if "item_key" in common:
+                    row[common.index("item_key")] = dataset + ":" + replacement
+        return sorted(tuple(row) for row in orig_rows) == sorted(target_rows)
+
+
+def rewrite_dataset_jsonl(work_dir: Path, id_remap: dict, normalized_files: dict):
+    """Update old absolute Windows image paths and remapped HaGRID item keys."""
+    for name in ("dataset.jsonl", "dataset_vlm.jsonl", "dataset_swig_corrected.jsonl"):
+        path = work_dir / name
+        if not path.is_file():
+            continue
+        temporary = path.with_suffix(path.suffix + ".migration-part")
+        changed = 0
+        with path.open(encoding="utf-8") as src, temporary.open(
+            "w", encoding="utf-8", newline="\n"
+        ) as out:
+            for lineno, raw in enumerate(src, 1):
+                if not raw.strip():
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    temporary.unlink(missing_ok=True)
+                    raise RuntimeError(f"invalid JSONL in {path}:{lineno}") from exc
+                identifier = record.get("image_id")
+                if isinstance(identifier, str) and ":" in identifier:
+                    dataset, old_id = identifier.split(":", 1)
+                    normalized = normalized_files.get((dataset, old_id))
+                    new_id = id_remap.get((dataset, old_id))
+                    if new_id:
+                        record["image_id"] = f"{dataset}:{new_id}"
+                        changed += 1
+                    if normalized:
+                        record["image_path"] = normalized.relative_to(work_dir).as_posix()
+                out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        os.replace(temporary, path)
+        if changed:
+            print(f"{name}: remapped {changed} HaGRID labels", flush=True)
 
 
 def migrate_work(source: Path, destination: Path, images: dict,
-                 original_images: dict, method: str, apply: bool):
-    """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
+                 original_images: dict, method: str, apply: bool,
+                 id_remap: dict | None = None):
+    """Move VLM state and caches while preserving completed SVOA labels."""
+    id_remap = id_remap or {}
     if not source.is_dir():
         raise ValueError(f"work directory missing: {source}")
     db_source = source / "state.sqlite3"
@@ -502,11 +550,15 @@ def migrate_work(source: Path, destination: Path, images: dict,
             "SELECT dataset,image_id,source_image,original_path,"
             "normalized_path,status FROM items"
         ))
+    normalized_files = {}
     for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
         key = (dataset, image_id)
-        if key not in images:
+        mapped_key = (dataset, id_remap.get(key, image_id))
+        if mapped_key not in images:
             counts["unmatched_teacher_items"] += 1
         rel = work_cache_relative(normalized_path)
+        if rel is not None:
+            normalized_files[key] = destination / rel
         if status != "done":
             continue
         if rel is None:
@@ -514,11 +566,15 @@ def migrate_work(source: Path, destination: Path, images: dict,
             continue
         if (source / rel).is_file() or (destination / rel).is_file():
             counts["present_normalized_cache"] += 1
-        elif key in original_images and original_images[key].is_file():
+        elif mapped_key in original_images and original_images[mapped_key].is_file():
             counts["rebuild_normalized_locally"] += 1
         else:
             counts["unrecoverable_teacher_rows"] += 1
     counts["teacher_rows"] = len(state_rows)
+    counts["reclassified_teacher_rows"] = sum(
+        1 for dataset, image_id, *_ in state_rows
+        if (dataset, image_id) in id_remap
+    )
     target_db = destination / "state.sqlite3"
     if target_db.is_file() and target_db.resolve() != db_source.resolve():
         with sqlite3.connect(target_db) as check:
@@ -528,12 +584,14 @@ def migrate_work(source: Path, destination: Path, images: dict,
             ).fetchone()[0]
             if table:
                 existing = check.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-                if existing and not same_teacher_labels(db_source, target_db):
+                if existing and not same_teacher_labels(db_source, target_db, id_remap):
                     counts["target_state_conflict"] = existing
                 elif existing:
                     counts["resumable_teacher_rows"] = existing
     if not apply:
         return dict(counts)
+    if counts["target_state_conflict"]:
+        raise RuntimeError("destination teacher state conflicts with old labels")
     if counts["unrecoverable_teacher_rows"]:
         raise RuntimeError(
             "VLM cache cannot be recovered for "
@@ -543,17 +601,6 @@ def migrate_work(source: Path, destination: Path, images: dict,
 
     destination.mkdir(parents=True, exist_ok=True)
     target_db = destination / "state.sqlite3"
-    if target_db.is_file() and target_db.resolve() != db_source.resolve():
-        with sqlite3.connect(target_db) as check:
-            if check.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'"
-            ).fetchone()[0] and check.execute(
-                "SELECT COUNT(*) FROM items"
-            ).fetchone()[0] and not same_teacher_labels(db_source, target_db):
-                raise RuntimeError(
-                    f"{target_db}: target VLM database already contains rows; "
-                    "merge manually rather than overwrite."
-                )
     transfer_tree(
         source, destination, method, True,
         frozenset({"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", ".env"}),
@@ -570,9 +617,12 @@ def migrate_work(source: Path, destination: Path, images: dict,
         from prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
 
     with sqlite3.connect(target_db) as db:
+        fields = {r[1] for r in db.execute("PRAGMA table_info(items)")}
         for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
-            key = (dataset, image_id)
-            source_image = str(images.get(key, source_image))
+            old_key = (dataset, image_id)
+            mapped_id = id_remap.get(old_key, image_id)
+            mapped_key = (dataset, mapped_id)
+            source_image = str(images.get(mapped_key, source_image))
             original_rel = work_cache_relative(original_path)
             normalized_rel = work_cache_relative(normalized_path)
             new_original = str(destination / original_rel) if original_rel else None
@@ -581,29 +631,30 @@ def migrate_work(source: Path, destination: Path, images: dict,
             if status == "done" and new_normalized:
                 norm_file = Path(new_normalized)
                 if not norm_file.is_file():
-                    normalize_image(
-                        Path(source_image), norm_file, DEFAULT_SIZE,
-                    )
+                    normalize_image(Path(source_image), norm_file, DEFAULT_SIZE)
                     hasher = hashlib.sha256()
                     with norm_file.open("rb") as stream:
                         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                             hasher.update(chunk)
                     normalized_hash = hasher.hexdigest()
-            if normalized_hash:
-                db.execute(
-                    "UPDATE items SET source_image=?,original_path=?,"
-                    "normalized_path=?,normalized_sha256=? "
-                    "WHERE dataset=? AND image_id=?",
-                    (source_image, new_original, new_normalized,
-                     normalized_hash, dataset, image_id),
-                )
-            else:
-                db.execute(
-                    "UPDATE items SET source_image=?,original_path=?,normalized_path=? "
-                    "WHERE dataset=? AND image_id=?",
-                    (source_image, new_original, new_normalized, dataset, image_id),
-                )
+            updates = {
+                "source_image": source_image,
+                "original_path": new_original,
+                "normalized_path": new_normalized,
+            }
+            if normalized_hash and "normalized_sha256" in fields:
+                updates["normalized_sha256"] = normalized_hash
+            if mapped_id != image_id:
+                updates["image_id"] = mapped_id
+                if "item_key" in fields:
+                    updates["item_key"] = f"{dataset}:{mapped_id}"
+            assignment = ",".join(f"{key}=?" for key in updates)
+            db.execute(
+                f"UPDATE items SET {assignment} WHERE dataset=? AND image_id=?",
+                (*updates.values(), dataset, image_id),
+            )
         db.commit()
+    rewrite_dataset_jsonl(destination, id_remap, normalized_files)
     return dict(counts)
 
 
