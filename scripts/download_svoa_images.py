@@ -1189,7 +1189,7 @@ def register_manual_images(dataset: str, output_dir: Path, db: StateDB) -> int:
         # A file named by stable_name() belongs to a previous downloader.
         # Never silently invent a manual: ID for it: that would count it
         # as another image and allow the same original to be downloaded twice.
-        if re.fullmatch(r".+-[0-9a-f]{12}\\.jpg", path.name):
+        if re.fullmatch(r".+-[0-9a-f]{12}\.jpg", path.name):
             raise RuntimeError(
                 f"{dataset}: unregistered managed image {path}. "
                 "Restore/migrate download_state.sqlite3 or manifest.jsonl "
