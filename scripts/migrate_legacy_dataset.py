@@ -669,10 +669,24 @@ def run(args) -> dict:
     )
     id_remap = canonicalize_hagrid_records(records, gestures)
     files, missing, unmatched, unclassified = inventory(source, records, dest)
+    # Files recovered from filenames (no download SQLite) also need HaGRID
+    # class qualifiers. The historical teacher metadata can prove their class.
+    extra_remap = canonicalize_hagrid_records(records, gestures)
+    id_remap.update(extra_remap)
     files = [
-        (path, key, row, final_relative_path(key[0], key[1], row, relative))
+        (
+            path,
+            (key[0], extra_remap.get(key, key[1])),
+            records[(key[0], extra_remap.get(key, key[1]))],
+            final_relative_path(
+                key[0], extra_remap.get(key, key[1]),
+                records[(key[0], extra_remap.get(key, key[1]))], relative,
+            ),
+        )
         for path, key, row, relative in files
     ]
+    unclassified = [item for item in unclassified
+                    if ("hagrid", item) not in extra_remap]
     count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
     report = {
         "from_download": str(source), "to_download": str(dest),
