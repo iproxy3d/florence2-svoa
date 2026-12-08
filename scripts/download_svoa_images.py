@@ -1354,6 +1354,21 @@ def run_dataset(
 ) -> None:
     target = args.limit_per_dataset
     if dataset == "hagrid":
+        # Old manually registered HaGRID images may have no gesture prefix.
+        # In that case the new per-gesture quotas cannot recognize them and
+        # would silently download duplicate images under gesture/... IDs.
+        classless = [
+            image_id for image_id in db.successful_ids("hagrid")
+            if not any(image_id.startswith(gesture + "/")
+                       for gesture in HAGRID_GESTURES)
+        ]
+        if classless:
+            raise RuntimeError(
+                f"hagrid: {len(classless)} legacy images have no gesture "
+                "prefix in their IDs (example: " + classless[0] + "). "
+                "Do not resume HaGRID until original class mapping is "
+                "restored in download_state.sqlite3 or manifest.jsonl."
+            )
         if args.skip_archive_probes:
             raise RuntimeError("remote ZIP probe skipped by --skip-archive-probes")
         download_hagrid(args, db, output_dir)
