@@ -10,7 +10,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from scripts.download_svoa_images import DownloadedImage, StateDB, stable_name
-from scripts.migrate_legacy_dataset import run, transfer, resolve_directories
+from scripts.migrate_legacy_dataset import run, transfer, resolve_directories, migrate_work
 
 
 def options(source, dest, **extra):
@@ -239,6 +239,51 @@ class MoveMigrationTest(unittest.TestCase):
                 db.assert_existing_files("hagrid", dest)
             finally:
                 db.close()
+
+    def test_resume_after_target_teacher_sqlite_was_written(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, dest = root / "old_download", root / "new_download"
+            old_work, new_work = root / "old_work", root / "new_work"
+            img = image(source, "gqa", "71")
+            make_download_state(source, [("gqa", "71", img)])
+            norm = old_work / "cache" / "normalized" / "gqa" / "71.jpg"
+            norm.parent.mkdir(parents=True)
+            Image.new("RGB", (768, 768), "green").save(norm)
+            with sqlite3.connect(old_work / "state.sqlite3") as db:
+                db.execute(
+                    "CREATE TABLE items(dataset TEXT,image_id TEXT,"
+                    "source_image TEXT,original_path TEXT,normalized_path TEXT,"
+                    "status TEXT,normalized_sha256 TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO items VALUES(?,?,?,?,?,?,?)",
+                    ("gqa", "71", str(img), None, str(norm), "done", None),
+                )
+            args = options(source, dest, from_work=old_work,
+                           to_work=new_work, apply=True)
+
+            def fail_after_database_created(*call_args):
+                result = migrate_work(*call_args)
+                if call_args[-1]:
+                    raise RuntimeError("interrupted after work SQLite")
+                return result
+
+            with patch(
+                "scripts.migrate_legacy_dataset.migrate_work",
+                side_effect=fail_after_database_created,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "work SQLite"):
+                    run(args)
+            self.assertTrue((new_work / "state.sqlite3").is_file())
+            self.assertTrue((old_work / "state.sqlite3").is_file())
+            preview = run(options(
+                source, dest, from_work=old_work, to_work=new_work,
+            ))
+            self.assertEqual(preview["work"]["resumable_teacher_rows"], 1)
+            done = run(args)
+            self.assertTrue(done["applied"])
+            self.assertFalse((old_work / "state.sqlite3").exists())
 
     def test_move_teacher_state_and_cache_without_api_calls(self):
         with tempfile.TemporaryDirectory() as raw:
