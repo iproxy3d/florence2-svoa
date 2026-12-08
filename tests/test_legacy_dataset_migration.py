@@ -146,6 +146,24 @@ class LegacyMigrationTest(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_cached_path_still_in_old_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old = base / "old" / "downloaded_images_v2"
+            new = base / "new" / "downloaded_images_v2"
+            image = self.make_image(old, "gqa", "42")
+            new.mkdir(parents=True)
+            db = StateDB(new / "download_state.sqlite3")
+            try:
+                db.record_success(DownloadedImage(
+                    dataset="gqa", image_id="42", source_ref="test",
+                    local_path=image, width=14, height=11,
+                ))
+                with self.assertRaisesRegex(RuntimeError, "stale SQLite"):
+                    db.assert_existing_files("gqa", new)
+            finally:
+                db.close()
+
     def test_teacher_cache_is_reconstructed_locally_and_labels_survive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
