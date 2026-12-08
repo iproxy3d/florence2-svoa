@@ -64,7 +64,7 @@ class MoveMigrationTest(unittest.TestCase):
             cached.parent.mkdir(parents=True)
             cached.write_text("a,b", encoding="utf-8")
             old_manifest = source / "manifest.jsonl"
-            old_manifest.write_text("legacy manifest", encoding="utf-8")
+            old_manifest.write_text("", encoding="utf-8")
 
             report = run(options(source, dest))
             self.assertFalse(report["applied"])
