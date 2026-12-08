@@ -108,6 +108,86 @@ def load_download_records(source: Path):
     return records, meta
 
 
+def hagrid_gesture_from_source_ref(source_ref: str | None) -> str | None:
+    """Identify a HaGRID class only from an explicit archive provenance."""
+    if not source_ref:
+        return None
+    gestures = set(HAGRID_GESTURES)
+    for name in re.findall(r"/([A-Za-z0-9_]+)\.zip(?=[?#]|$)", str(source_ref)):
+        if name in gestures:
+            return name
+    return None
+
+
+def hagrid_gesture_metadata(work_dir: Path | None) -> dict[str, str]:
+    """Recover original HaGRID archive provenance from historical VLM rows."""
+    gestures: dict[str, str] = {}
+    if work_dir is None:
+        return gestures
+    db_file = work_dir / "state.sqlite3"
+    if not db_file.is_file():
+        return gestures
+    with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as db:
+        for image_id, metadata in db.execute(
+            "SELECT image_id,source_metadata_json FROM items WHERE dataset='hagrid'"
+        ):
+            try:
+                gesture = hagrid_gesture_from_source_ref(
+                    json.loads(metadata or "{}").get("source_ref")
+                )
+            except (TypeError, ValueError):
+                continue
+            if gesture:
+                gestures[str(image_id)] = gesture
+    return gestures
+
+
+def canonicalize_hagrid_records(records: dict, gestures: dict[str, str]):
+    """Re-key old classless HaGRID IDs to gesture/member IDs.
+
+    Old samples sometimes used plain member names as HaGRID image IDs.
+    New downloader counts per-gesture prefixes; preserving plain IDs would
+    cause duplicate re-downloads, so proven archive classes are restored.
+    """
+    remap = {}
+    for key, row in list(records.items()):
+        dataset, old_id = key
+        if dataset != "hagrid" or any(
+            old_id.startswith(gesture + "/") for gesture in HAGRID_GESTURES
+        ):
+            continue
+        gesture = hagrid_gesture_from_source_ref(row.get("source_ref"))
+        if gesture is None:
+            gesture = gestures.get(old_id)
+        if gesture is None:
+            if row.get("status") == "done":
+                raise RuntimeError(
+                    "HaGRID image has no verified class: " + old_id +
+                    ". Restore original download SQLite or VLM source_ref."
+                )
+            continue
+        new_id = f"{gesture}/{old_id}"
+        new_key = (dataset, new_id)
+        if new_key in records and new_key != key:
+            raise RuntimeError(
+                f"HaGRID IDs collide during migration: {old_id} -> {new_id}"
+            )
+        replacement = dict(row)
+        replacement["image_id"] = new_id
+        replacement["_legacy_image_id"] = old_id
+        del records[key]
+        records[new_key] = replacement
+        remap[key] = new_id
+    return remap
+
+
+def final_relative_path(dataset: str, image_id: str, row: dict, old_relative: Path):
+    """Keep manual filenames; canonicalize downloader-managed old filenames."""
+    if row.get("_legacy_image_id") and row.get("status") == "done":
+        return Path(dataset) / stable_name(dataset, image_id)
+    return old_relative
+
+
 def expected_source_file(source: Path, row: dict) -> Path:
     dataset, image_id = row["dataset"], row["image_id"]
     local = str(row.get("local_path") or "").replace("\\", "/")
@@ -128,6 +208,9 @@ def expected_source_file(source: Path, row: dict) -> Path:
         candidates.append(local.rsplit(marker, 1)[1])
     if original_name:
         candidates.append(original_name)
+    legacy_id = row.get("_legacy_image_id")
+    if legacy_id:
+        candidates.append(stable_name(dataset, legacy_id))
 
     for name in candidates:
         relative = Path(name)
@@ -530,7 +613,15 @@ def run(args) -> dict:
     if not source.is_dir():
         raise ValueError(f"source download folder does not exist: {source}")
     records, metadata = load_download_records(source)
+    gestures = hagrid_gesture_metadata(
+        args.from_work.expanduser().resolve() if args.from_work else None
+    )
+    id_remap = canonicalize_hagrid_records(records, gestures)
     files, missing, unmatched, unclassified = inventory(source, records, dest)
+    files = [
+        (path, key, row, final_relative_path(key[0], key[1], row, relative))
+        for path, key, row, relative in files
+    ]
     count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
     report = {
         "from_download": str(source), "to_download": str(dest),
@@ -551,6 +642,7 @@ def run(args) -> dict:
             1 for path, _, _, _ in files
             if path.is_relative_to(dest)
         ),
+        "reclassified_hagrid_images": len(id_remap),
     }
     image_paths = {
         key: dest / relative for _, key, _, relative in files
@@ -560,7 +652,7 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            original_images, args.method, False,
+            original_images, args.method, False, id_remap,
         )
     if (report["work"] or {}).get("target_state_conflict"):
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -607,6 +699,7 @@ def run(args) -> dict:
         copy = dict(row)
         if row.get("status") == "done":
             copy["local_path"] = str(image_paths[key].resolve())
+        copy.pop("_legacy_image_id", None)
         updated_rows.append(copy)
     merge_download_state(dest, updated_rows, metadata)
     old_status = source / "source_status.json"
@@ -626,7 +719,7 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            image_paths, args.method, True,
+            image_paths, args.method, True, id_remap,
         )
     report["applied"] = True
     report_path = dest / "migration_report.json"
