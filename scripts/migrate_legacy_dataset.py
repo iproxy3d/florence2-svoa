@@ -300,6 +300,8 @@ def work_cache_relative(value: str | None):
     normalized = str(value).replace("\\", "/")
     marker = "/cache/"
     if marker not in normalized:
+        if normalized.startswith("cache/"):
+            return Path(normalized)
         return None
     return Path("cache") / normalized.split(marker, 1)[1]
 
@@ -443,8 +445,6 @@ def run(args) -> dict:
             args.to_work.expanduser().resolve(), image_paths,
             original_images, args.method, False,
         )
-    if not files:
-        raise RuntimeError("no image files found to migrate; verify the source path")
     if (report["work"] or {}).get("unrecoverable_teacher_rows"):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         raise RuntimeError("unrecoverable VLM cache rows; supply the original normalized cache")
@@ -455,6 +455,8 @@ def run(args) -> dict:
             "HaGRID images. Supply the original download_state.sqlite3/"
             "manifest.jsonl or restore the files. Nothing was changed."
         )
+    if not files:
+        raise RuntimeError("no image files found to migrate; verify the source path")
     if not args.apply:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return report
