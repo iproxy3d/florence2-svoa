@@ -245,8 +245,14 @@ def transfer(source: Path, destination: Path, method: str, apply: bool):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if method == "move":
         if source.stat().st_dev == destination.parent.stat().st_dev:
-            os.rename(source, destination)
-            return "moved"
+            try:
+                os.rename(source, destination)
+                return "moved"
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Bind-mounted filesystems can report the same st_dev but
+                # still reject rename across mount points.
         # Cross-device: at most one temporary file is needed.
         temporary = destination.with_name(destination.name + ".migration-part")
         try:
