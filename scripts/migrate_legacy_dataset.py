@@ -486,7 +486,7 @@ def run(args) -> dict:
     if not source.is_dir():
         raise ValueError(f"source download folder does not exist: {source}")
     records, metadata = load_download_records(source)
-    files, missing, unmatched, unclassified = inventory(source, records)
+    files, missing, unmatched, unclassified = inventory(source, records, dest)
     count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
     report = {
         "from_download": str(source), "to_download": str(dest),
@@ -502,6 +502,11 @@ def run(args) -> dict:
             "unclassified_hagrid": unclassified[:8],
         },
         "work": None, "applied": False,
+        "method": args.method,
+        "already_at_destination": sum(
+            1 for path, _, _, _ in files
+            if path.is_relative_to(dest)
+        ),
     }
     image_paths = {
         key: dest / relative for _, key, _, relative in files
@@ -528,6 +533,15 @@ def run(args) -> dict:
         )
     if not files:
         raise RuntimeError("no image files found to migrate; verify the source path")
+    # Detect target conflicts for the entire transfer before any source is removed.
+    for path, key, row, relative in files:
+        target = dest / relative
+        if path != target and target.is_file() and not same_file_content(path, target):
+            raise RuntimeError(f"target image conflicts with historical ID {key}: {target}")
+    # Verify both directories are disjoint, otherwise moving can traverse its
+    # own output and accidentally move already-migrated images again.
+    if source != dest and (source in dest.parents or dest in source.parents):
+        raise RuntimeError("download source and target directories must not be nested")
     if not args.apply:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return report
@@ -548,13 +562,34 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            original_images, args.method, True,
+            image_paths, args.method, True,
         )
     report["applied"] = True
-    (dest / "migration_report.json").write_text(
+    report_path = dest / "migration_report.json"
+    tmp_report = report_path.with_suffix(".json.tmp")
+    tmp_report.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    tmp_report.replace(report_path)
+
+    if args.method == "move" and source != dest:
+        # The target database, manifest and report are now complete. Remove
+        # old metadata only at the end so a partial move is always resumable.
+        for name in ("download_state.sqlite3", "download_state.sqlite3-wal",
+                     "download_state.sqlite3-shm", "manifest.jsonl"):
+            (source / name).unlink(missing_ok=True)
+        status = source / "source_status.json"
+        if status.is_file():
+            # Original report contains old directory strings. The next
+            # download will regenerate the authoritative source_status.json.
+            status.unlink()
+        if args.from_work:
+            old_work = args.from_work.expanduser().resolve()
+            new_work = args.to_work.expanduser().resolve()
+            if old_work != new_work:
+                for name in ("state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"):
+                    (old_work / name).unlink(missing_ok=True)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return report
 
@@ -565,7 +600,7 @@ def main():
     parser.add_argument("--to-download", type=Path, default=Path("downloaded_images_v2"))
     parser.add_argument("--from-work", type=Path)
     parser.add_argument("--to-work", type=Path, default=Path("svoa_work_v2"))
-    parser.add_argument("--method", choices=("copy", "hardlink"), default="hardlink")
+    parser.add_argument("--method", choices=("move", "copy", "hardlink"), default="move")
     parser.add_argument("--apply", action="store_true", help="commit after safe dry run")
     args = parser.parse_args()
     try:
