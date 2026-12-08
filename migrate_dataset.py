@@ -71,16 +71,16 @@ def migrate(old_root: Path, new_root: Path, dry_run: bool = False,
     new_root = new_root.expanduser().resolve()
     if not old_root.is_dir():
         raise ValueError(f"the old dataset folder does not exist: {old_root}")
+    if old_root == new_root or old_root in new_root.parents or new_root in old_root.parents:
+        raise ValueError(
+            "old dataset and new florence2-svoa must be distinct, non-nested folders"
+        )
     if not new_root.is_dir() or not (new_root / "svoa.py").is_file() or not (
         new_root / "scripts" / "download_svoa_images.py"
     ).is_file():
         raise ValueError(
             f"the destination must be the EXISTING florence2-svoa "
             f"repository root, not its dataset subfolder: {new_root}"
-        )
-    if old_root == new_root or old_root in new_root.parents or new_root in old_root.parents:
-        raise ValueError(
-            "old dataset and new florence2-svoa must be distinct, non-nested folders"
         )
     args = SimpleNamespace(
         from_root=old_root, to_root=new_root,
