@@ -220,6 +220,26 @@ class MoveMigrationTest(unittest.TestCase):
             self.assertEqual(new.read_bytes(), content)
             self.assertFalse(new.with_name("new.jpg.migration-part").exists())
 
+    def test_nested_manual_image_keeps_id_and_subdirectory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, dest = root / "old", root / "new"
+            image_id = "like/manual:like/custom.jpg"
+            path = source / "hagrid" / "like" / "custom.jpg"
+            path.parent.mkdir(parents=True)
+            Image.new("RGB", (11, 12), "orange").save(path)
+            make_download_state(source, [("hagrid", image_id, path)])
+            done = run(options(source, dest, apply=True))
+            self.assertTrue(done["applied"])
+            self.assertFalse(path.exists())
+            self.assertTrue((dest / "hagrid" / "like" / "custom.jpg").exists())
+            db = StateDB(dest / "download_state.sqlite3")
+            try:
+                self.assertEqual(db.successful_ids("hagrid"), {image_id})
+                db.assert_existing_files("hagrid", dest)
+            finally:
+                db.close()
+
     def test_move_teacher_state_and_cache_without_api_calls(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
