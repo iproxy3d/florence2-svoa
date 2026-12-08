@@ -6,13 +6,13 @@ Run from repository root, for example:
         --from-download /old/dataset/downloaded_images_v2 \
         --to-download ./downloaded_images_v2
 
-Nothing is written until --apply is supplied. The original source is never
-removed. The download SQLite database or manifest is the preferred source of
+Nothing is written until --apply is supplied. In --method move, source files are removed individually after transfer. The download SQLite database or manifest is the preferred source of
 image IDs; filename-only recovery requires a verified SHA-256 suffix match.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -117,67 +117,112 @@ def expected_source_file(source: Path, row: dict) -> Path:
     canonical = source / dataset / stable_name(dataset, image_id)
     if canonical.is_file():
         return canonical
+
+    candidates = []
+    # Manually registered image IDs already encode the full relative path.
+    if "manual:" in image_id:
+        candidates.append(image_id.split("manual:", 1)[1])
+    # Old SQLite local_path may be absolute; retain the part *below* dataset.
+    marker = "/" + dataset + "/"
+    if marker in local:
+        candidates.append(local.rsplit(marker, 1)[1])
     if original_name:
-        alternative = source / dataset / original_name
+        candidates.append(original_name)
+
+    for name in candidates:
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        alternative = source / dataset / relative
         if alternative.is_file():
             return alternative
     return canonical
 
 
-def inventory(source: Path, records: dict):
-    """Match every existing JPEG to exactly one historical identity."""
-    files = []
-    unidentified = []
-    reverse: dict[Path, tuple[str, str]] = {}
-    missing = []
-    unclassified_hagrid = []
+def inventory(source: Path, records: dict, destination: Path | None = None):
+    """Match original IDs across old and new folders, including interrupted moves.
+
+    Source SQLite remains in place until completion. If a move was interrupted
+    after os.rename but before updating SQLite, the destination file is still
+    matched to that SQLite identity on the next invocation.
+    """
+    destination = destination or source
+    files: dict[tuple[str, str], tuple] = {}
+    seen_paths: set[Path] = set()
+    missing: list[str] = []
+    unidentified: list[str] = []
+    unclassified_hagrid: list[str] = []
 
     for key, row in records.items():
         if row.get("status") != "done":
             continue
-        path = expected_source_file(source, row)
-        if not path.is_file():
+        old_file = expected_source_file(source, row)
+        new_file = expected_source_file(destination, row)
+        old_exists, new_exists = old_file.is_file(), new_file.is_file()
+        if old_exists and new_exists and old_file != new_file:
+            if not same_file_content(old_file, new_file):
+                raise RuntimeError(
+                    f"same image ID has different source and target content: {key}"
+                )
+        if not old_exists and not new_exists:
             missing.append(f"{key[0]}:{key[1]}")
             continue
-        if path in reverse and reverse[path] != key:
-            raise RuntimeError(f"two IDs point at the same image: {path}")
-        reverse[path] = key
+        chosen = old_file if old_exists else new_file
+        base = source if old_exists else destination
+        seen_paths.add(chosen)
+        if old_exists and new_exists:
+            seen_paths.add(new_file)
+        files[key] = (chosen, key, row, chosen.relative_to(base))
 
-    for dataset in DATASETS:
-        root = source / dataset
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+    roots = [source]
+    if source != destination:
+        roots.append(destination)
+    for base in roots:
+        for dataset in DATASETS:
+            folder = base / dataset
+            if not folder.is_dir():
                 continue
-            key = reverse.get(path)
-            if key is None:
-                recovered = verify_recovered_id(dataset, path.name)
-                if recovered is not None:
-                    key = (dataset, recovered)
-                    if key in records and records[key].get("status") == "done":
-                        unidentified.append(str(path))
-                        continue
-                    records[key] = {
-                        "dataset": dataset, "image_id": recovered,
-                        "source_ref": "legacy://verified-filename",
-                        "local_path": str(path),
-                        "width": None, "height": None,
-                        "status": "done", "attempts": 1, "last_error": None,
-                        "created_at": None, "updated_at": None,
-                    }
-                else:
+            for path in sorted(folder.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                    continue
+                if path in seen_paths:
+                    continue
+                image_id = verify_recovered_id(dataset, path.name)
+                if image_id is None:
                     unidentified.append(str(path))
                     continue
-            row = records[key]
-            if dataset == "hagrid" and not any(
-                row["image_id"].startswith(f"{gesture}/")
-                for gesture in HAGRID_GESTURES
-            ):
-                unclassified_hagrid.append(row["image_id"])
-            files.append((path, key, row, path.relative_to(source)))
-    return files, missing, unidentified, unclassified_hagrid
+                key = (dataset, image_id)
+                if key in files:
+                    other = files[key][0]
+                    if not same_file_content(other, path):
+                        raise RuntimeError(
+                            f"duplicate image ID has different content: {key}"
+                        )
+                    seen_paths.add(path)
+                    # Preserve the source copy as the one that must be moved.
+                    if base == source:
+                        files[key] = (path, key, files[key][2], path.relative_to(base))
+                    continue
+                if key in records and records[key].get("status") == "done":
+                    unidentified.append(str(path))
+                    continue
+                records[key] = {
+                    "dataset": dataset, "image_id": image_id,
+                    "source_ref": "legacy://verified-filename",
+                    "local_path": str(path),
+                    "width": None, "height": None,
+                    "status": "done", "attempts": 1, "last_error": None,
+                    "created_at": None, "updated_at": None,
+                }
+                files[key] = (path, key, records[key], path.relative_to(base))
+                seen_paths.add(path)
 
+    for dataset, image_id in files:
+        if dataset == "hagrid" and not any(
+            image_id.startswith(f"{gesture}/") for gesture in HAGRID_GESTURES
+        ):
+            unclassified_hagrid.append(image_id)
+    return list(files.values()), missing, unidentified, unclassified_hagrid
 
 def same_file_content(source: Path, dest: Path) -> bool:
     if source.samefile(dest):
@@ -194,18 +239,52 @@ def same_file_content(source: Path, dest: Path) -> bool:
 
 
 def transfer(source: Path, destination: Path, method: str, apply: bool):
+    """Move source immediately. Atomic rename uses no extra image storage.
+
+    When the two folders are on different filesystems, copy *one* file to a
+    temporary destination, verify its SHA-256, atomically install it and only
+    then remove the source. Thus extra space is bounded by the largest single
+    image rather than the size of the dataset.
+    """
     if source.resolve() == destination.resolve():
         return "same"
     if destination.exists():
         if not same_file_content(source, destination):
             raise RuntimeError(f"conflicting destination (not identical): {destination}")
+        if apply and method == "move":
+            source.unlink()
+            return "deduplicated"
         return "existing"
     if not apply:
         return "planned"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if method == "move":
+        if source.stat().st_dev == destination.parent.stat().st_dev:
+            try:
+                os.rename(source, destination)
+                return "moved"
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Bind-mounted filesystems can report the same st_dev but
+                # still reject rename across mount points.
+        # Cross-device: at most one temporary file is needed.
+        temporary = destination.with_name(destination.name + ".migration-part")
+        try:
+            with source.open("rb") as src, temporary.open("wb") as target:
+                shutil.copyfileobj(src, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            shutil.copystat(source, temporary)
+            if not same_file_content(source, temporary):
+                raise RuntimeError(f"file verification failed: {source}")
+            os.replace(temporary, destination)
+            source.unlink()
+            return "moved-cross-device"
+        finally:
+            temporary.unlink(missing_ok=True)
+
     temporary = destination.with_name(destination.name + ".migration-part")
-    if temporary.exists():
-        temporary.unlink()
     try:
         if method == "hardlink":
             try:
@@ -220,7 +299,6 @@ def transfer(source: Path, destination: Path, method: str, apply: bool):
         raise
     return "created"
 
-
 def transfer_tree(source: Path, destination: Path, method: str, apply: bool,
                   skip: frozenset[str] = frozenset()):
     count = 0
@@ -231,6 +309,8 @@ def transfer_tree(source: Path, destination: Path, method: str, apply: bool,
             continue
         transfer(path, destination / path.relative_to(source), method, apply)
         count += 1
+        if apply and count % 1000 == 0:
+            print(f"auxiliary files moved: {count} ({source.name})", flush=True)
     return count
 
 
@@ -306,6 +386,25 @@ def work_cache_relative(value: str | None):
     return Path("cache") / normalized.split(marker, 1)[1]
 
 
+def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
+    """Allow resuming a partial VLM migration only when labels match exactly."""
+    fields = (
+        "item_key", "dataset", "image_id", "status",
+        "subject", "action", "object", "adjuncts",
+        "teacher_model", "prompt_version", "raw_response",
+    )
+    with sqlite3.connect(source_db) as source, sqlite3.connect(target_db) as target:
+        def columns(conn):
+            return {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+        common = [field for field in fields
+                  if field in columns(source) and field in columns(target)]
+        if "dataset" not in common or "image_id" not in common:
+            return False
+        projection = ", ".join(common)
+        sql = f"SELECT {projection} FROM items ORDER BY dataset,image_id"
+        return list(source.execute(sql)) == list(target.execute(sql))
+
+
 def migrate_work(source: Path, destination: Path, images: dict,
                  original_images: dict, method: str, apply: bool):
     """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
@@ -345,9 +444,11 @@ def migrate_work(source: Path, destination: Path, images: dict,
                 "WHERE type='table' AND name='items'"
             ).fetchone()[0]
             if table:
-                counts["target_state_conflict"] = check.execute(
-                    "SELECT COUNT(*) FROM items"
-                ).fetchone()[0]
+                existing = check.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                if existing and not same_teacher_labels(db_source, target_db):
+                    counts["target_state_conflict"] = existing
+                elif existing:
+                    counts["resumable_teacher_rows"] = existing
     if not apply:
         return dict(counts)
     if counts["unrecoverable_teacher_rows"]:
@@ -365,7 +466,7 @@ def migrate_work(source: Path, destination: Path, images: dict,
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'"
             ).fetchone()[0] and check.execute(
                 "SELECT COUNT(*) FROM items"
-            ).fetchone()[0]:
+            ).fetchone()[0] and not same_teacher_labels(db_source, target_db):
                 raise RuntimeError(
                     f"{target_db}: target VLM database already contains rows; "
                     "merge manually rather than overwrite."
@@ -429,7 +530,7 @@ def run(args) -> dict:
     if not source.is_dir():
         raise ValueError(f"source download folder does not exist: {source}")
     records, metadata = load_download_records(source)
-    files, missing, unmatched, unclassified = inventory(source, records)
+    files, missing, unmatched, unclassified = inventory(source, records, dest)
     count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
     report = {
         "from_download": str(source), "to_download": str(dest),
@@ -445,6 +546,11 @@ def run(args) -> dict:
             "unclassified_hagrid": unclassified[:8],
         },
         "work": None, "applied": False,
+        "method": args.method,
+        "already_at_destination": sum(
+            1 for path, _, _, _ in files
+            if path.is_relative_to(dest)
+        ),
     }
     image_paths = {
         key: dest / relative for _, key, _, relative in files
@@ -471,13 +577,29 @@ def run(args) -> dict:
         )
     if not files:
         raise RuntimeError("no image files found to migrate; verify the source path")
+    # Detect target conflicts for the entire transfer before any source is removed.
+    for path, key, row, relative in files:
+        target = dest / relative
+        if path != target and target.is_file() and not same_file_content(path, target):
+            raise RuntimeError(f"target image conflicts with historical ID {key}: {target}")
+    # Verify both directories are disjoint, otherwise moving can traverse its
+    # own output and accidentally move already-migrated images again.
+    if source != dest and (source in dest.parents or dest in source.parents):
+        raise RuntimeError("download source and target directories must not be nested")
     if not args.apply:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return report
 
     # Transfer all files before claiming successful downloads in SQLite.
-    for source_file, key, row, relative in files:
+    print(f"Starting {args.method}: {len(files)} identified images", flush=True)
+    for index, (source_file, key, row, relative) in enumerate(files, 1):
         transfer(source_file, dest / relative, args.method, True)
+        if index % 1000 == 0 or index == len(files):
+            print(
+                f"images processed: {index}/{len(files)} "
+                f"({100.0 * index / len(files):.1f}%)",
+                flush=True,
+            )
     for folder in AUXILIARY:
         transfer_tree(source / folder, dest / folder, args.method, True)
     updated_rows = []
@@ -487,31 +609,135 @@ def run(args) -> dict:
             copy["local_path"] = str(image_paths[key].resolve())
         updated_rows.append(copy)
     merge_download_state(dest, updated_rows, metadata)
+    old_status = source / "source_status.json"
+    if old_status.is_file():
+        status = json.loads(old_status.read_text(encoding="utf-8"))
+        for item in status.get("sources", []):
+            if item.get("dataset") in DATASETS:
+                item["directory"] = str(dest / item["dataset"])
+        status_target = dest / "source_status.json"
+        temporary_status = dest / "source_status.json.migration-part"
+        temporary_status.write_text(
+            json.dumps(status, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_status.replace(status_target)
     if args.from_work:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            original_images, args.method, True,
+            image_paths, args.method, True,
         )
     report["applied"] = True
-    (dest / "migration_report.json").write_text(
+    report_path = dest / "migration_report.json"
+    tmp_report = report_path.with_suffix(".json.tmp")
+    tmp_report.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    tmp_report.replace(report_path)
+
+    if args.method == "move" and source != dest:
+        # The target database, manifest and report are now complete. Remove
+        # old metadata only at the end so a partial move is always resumable.
+        for name in ("download_state.sqlite3", "download_state.sqlite3-wal",
+                     "download_state.sqlite3-shm", "manifest.jsonl"):
+            (source / name).unlink(missing_ok=True)
+        (source / "source_status.json").unlink(missing_ok=True)
+        if args.from_work:
+            old_work = args.from_work.expanduser().resolve()
+            new_work = args.to_work.expanduser().resolve()
+            if old_work != new_work:
+                for name in ("state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"):
+                    (old_work / name).unlink(missing_ok=True)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return report
 
 
+def resolve_directories(args):
+    """Select the legacy layout based on actual files, not empty placeholders."""
+    if args.from_root is None and args.from_download is None:
+        raise ValueError("specify --from-root or --from-download")
+    if args.from_root is not None:
+        old_root = args.from_root.expanduser().resolve()
+        if not old_root.is_dir():
+            raise ValueError(f"old dataset folder does not exist: {old_root}")
+        if args.from_download is None:
+            candidates = [
+                old_root / "downloaded_images_v2",
+                old_root / "downloaded_images",
+            ]
+            viable = []
+            for folder in candidates:
+                if not folder.is_dir():
+                    continue
+                count = sum(
+                    1 for dataset in DATASETS
+                    for p in (folder / dataset).glob("*")
+                    if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+                )
+                has_db = (folder / "download_state.sqlite3").is_file()
+                has_manifest = (folder / "manifest.jsonl").is_file()
+                if count or has_db or has_manifest:
+                    viable.append((folder, count, has_db, has_manifest))
+            if len(viable) > 1:
+                raise ValueError(
+                    "both downloaded_images and downloaded_images_v2 contain "
+                    "data; choose one explicitly with --from-download"
+                )
+            if not viable:
+                raise ValueError(
+                    f"no image data or download SQLite found under {old_root}; "
+                    "use --from-download to select the actual source"
+                )
+            args.from_download = viable[0][0]
+        if args.from_work is None and not args.skip_work:
+            possible = [
+                old_root / "svoa_work",
+                old_root / "svoa_work_v2",
+            ]
+            existing = [p for p in possible if (p / "state.sqlite3").is_file()]
+            if len(existing) > 1:
+                raise ValueError(
+                    "two VLM work databases exist; select --from-work explicitly "
+                    "or pass --skip-work"
+                )
+            if existing:
+                args.from_work = existing[0]
+    if args.skip_work and args.from_work is not None:
+        raise ValueError("--skip-work is incompatible with --from-work")
+    if args.to_download is None:
+        new_root = args.to_root or Path(".")
+        args.to_download = new_root / "downloaded_images_v2"
+    if args.to_work is None:
+        new_root = args.to_root or Path(".")
+        args.to_work = new_root / "svoa_work_v2"
+    return args
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-download", type=Path, required=True)
-    parser.add_argument("--to-download", type=Path, default=Path("downloaded_images_v2"))
+    parser.add_argument(
+        "--from-root", type=Path,
+        help="old dataset/ folder; auto-detect downloaded_images[_v2] and svoa_work",
+    )
+    parser.add_argument(
+        "--to-root", type=Path,
+        help="new florence2-svoa repo folder (defaults to current directory)",
+    )
+    parser.add_argument("--from-download", type=Path)
+    parser.add_argument("--to-download", type=Path)
     parser.add_argument("--from-work", type=Path)
-    parser.add_argument("--to-work", type=Path, default=Path("svoa_work_v2"))
-    parser.add_argument("--method", choices=("copy", "hardlink"), default="hardlink")
+    parser.add_argument("--to-work", type=Path)
+    parser.add_argument(
+        "--skip-work", action="store_true",
+        help="only migrate downloads; leave the VLM cache in its old location",
+    )
+    parser.add_argument("--method", choices=("move", "copy", "hardlink"), default="move")
     parser.add_argument("--apply", action="store_true", help="commit after safe dry run")
     args = parser.parse_args()
     try:
+        args = resolve_directories(args)
         run(args)
     except (ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"MIGRATION BLOCKED: {exc}", file=sys.stderr)
