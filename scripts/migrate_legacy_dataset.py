@@ -305,7 +305,8 @@ def work_cache_relative(value: str | None):
 
 
 def migrate_work(source: Path, destination: Path, images: dict,
-                 method: str, apply: bool):
+                 original_images: dict, method: str, apply: bool):
+    """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
     if not source.is_dir():
         raise ValueError(f"work directory missing: {source}")
     db_source = source / "state.sqlite3"
@@ -318,16 +319,30 @@ def migrate_work(source: Path, destination: Path, images: dict,
             "normalized_path,status FROM items"
         ))
     for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
-        if (dataset, image_id) not in images:
+        key = (dataset, image_id)
+        if key not in images:
             counts["unmatched_teacher_items"] += 1
         rel = work_cache_relative(normalized_path)
-        if status == "done" and rel is not None and not (
-            (source / rel).is_file() or (destination / rel).is_file()
-        ):
-            counts["missing_normalized_cache"] += 1
+        if status != "done":
+            continue
+        if rel is None:
+            counts["unrecoverable_teacher_rows"] += 1
+            continue
+        if (source / rel).is_file() or (destination / rel).is_file():
+            counts["present_normalized_cache"] += 1
+        elif key in original_images and original_images[key].is_file():
+            counts["rebuild_normalized_locally"] += 1
+        else:
+            counts["unrecoverable_teacher_rows"] += 1
     counts["teacher_rows"] = len(state_rows)
     if not apply:
         return dict(counts)
+    if counts["unrecoverable_teacher_rows"]:
+        raise RuntimeError(
+            "VLM cache cannot be recovered for "
+            f"{counts['unrecoverable_teacher_rows']} rows; "
+            "transfer normalized cache files or omit --from-work."
+        )
 
     destination.mkdir(parents=True, exist_ok=True)
     target_db = destination / "state.sqlite3"
@@ -349,21 +364,48 @@ def migrate_work(source: Path, destination: Path, images: dict,
     if target_db.resolve() == db_source.resolve():
         print(f"Backing up VLM SQLite: {backup_database(target_db)}")
     else:
-        with sqlite3.connect(db_source) as old, sqlite3.connect(target_db) as new:
-            old.backup(new)
+        with sqlite3.connect(db_source) as prior, sqlite3.connect(target_db) as new:
+            prior.backup(new)
+
+    try:
+        from .prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
+    except ImportError:
+        from prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
 
     with sqlite3.connect(target_db) as db:
         for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
-            source_image = str(images.get((dataset, image_id), source_image))
+            key = (dataset, image_id)
+            source_image = str(images.get(key, source_image))
             original_rel = work_cache_relative(original_path)
             normalized_rel = work_cache_relative(normalized_path)
             new_original = str(destination / original_rel) if original_rel else None
             new_normalized = str(destination / normalized_rel) if normalized_rel else None
-            db.execute(
-                "UPDATE items SET source_image=?,original_path=?,normalized_path=? "
-                "WHERE dataset=? AND image_id=?",
-                (source_image, new_original, new_normalized, dataset, image_id),
-            )
+            normalized_hash = None
+            if status == "done" and new_normalized:
+                norm_file = Path(new_normalized)
+                if not norm_file.is_file():
+                    normalize_image(
+                        Path(source_image), norm_file, DEFAULT_SIZE,
+                    )
+                    hasher = hashlib.sha256()
+                    with norm_file.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            hasher.update(chunk)
+                    normalized_hash = hasher.hexdigest()
+            if normalized_hash:
+                db.execute(
+                    "UPDATE items SET source_image=?,original_path=?,"
+                    "normalized_path=?,normalized_sha256=? "
+                    "WHERE dataset=? AND image_id=?",
+                    (source_image, new_original, new_normalized,
+                     normalized_hash, dataset, image_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE items SET source_image=?,original_path=?,normalized_path=? "
+                    "WHERE dataset=? AND image_id=?",
+                    (source_image, new_original, new_normalized, dataset, image_id),
+                )
         db.commit()
     return dict(counts)
 
@@ -394,14 +436,18 @@ def run(args) -> dict:
     image_paths = {
         key: dest / relative for _, key, _, relative in files
     }
+    original_images = {key: path for path, key, _, _ in files}
     if args.from_work:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            args.method, False,
+            original_images, args.method, False,
         )
     if not files:
         raise RuntimeError("no image files found to migrate; verify the source path")
+    if (report["work"] or {}).get("unrecoverable_teacher_rows"):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise RuntimeError("unrecoverable VLM cache rows; supply the original normalized cache")
     if missing or unmatched or unclassified:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         raise RuntimeError(
@@ -429,7 +475,7 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            args.method, True,
+            original_images, args.method, True,
         )
     report["applied"] = True
     (dest / "migration_report.json").write_text(
