@@ -19,3 +19,8 @@ checkpoint-*/
 *.mp4
 *.avi
 *.mov
+
+# Local data imported from a separate legacy dataset/ folder
+.env.legacy-migration
+legacy_assets/
+florence2_svoa*/

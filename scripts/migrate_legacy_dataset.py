@@ -108,6 +108,89 @@ def load_download_records(source: Path):
     return records, meta
 
 
+def hagrid_gesture_from_source_ref(source_ref: str | None) -> str | None:
+    """Identify a HaGRID class only from an explicit archive provenance."""
+    if not source_ref:
+        return None
+    gestures = set(HAGRID_GESTURES)
+    for name in re.findall(r"/([A-Za-z0-9_]+)\.zip(?=[?#]|$)", str(source_ref)):
+        if name in gestures:
+            return name
+    return None
+
+
+def hagrid_gesture_metadata(work_dir: Path | None) -> dict[str, str]:
+    """Recover original HaGRID archive provenance from historical VLM rows."""
+    gestures: dict[str, str] = {}
+    if work_dir is None:
+        return gestures
+    db_file = work_dir / "state.sqlite3"
+    if not db_file.is_file():
+        return gestures
+    with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as db:
+        fields = {column[1] for column in db.execute("PRAGMA table_info(items)")}
+        if "source_metadata_json" not in fields:
+            return gestures
+        for image_id, metadata in db.execute(
+            "SELECT image_id,source_metadata_json FROM items WHERE dataset='hagrid'"
+        ):
+            try:
+                gesture = hagrid_gesture_from_source_ref(
+                    json.loads(metadata or "{}").get("source_ref")
+                )
+            except (TypeError, ValueError):
+                continue
+            if gesture:
+                gestures[str(image_id)] = gesture
+    return gestures
+
+
+def canonicalize_hagrid_records(records: dict, gestures: dict[str, str]):
+    """Re-key old classless HaGRID IDs to gesture/member IDs.
+
+    Old samples sometimes used plain member names as HaGRID image IDs.
+    New downloader counts per-gesture prefixes; preserving plain IDs would
+    cause duplicate re-downloads, so proven archive classes are restored.
+    """
+    remap = {}
+    for key, row in list(records.items()):
+        dataset, old_id = key
+        if dataset != "hagrid" or any(
+            old_id.startswith(gesture + "/") for gesture in HAGRID_GESTURES
+        ):
+            continue
+        gesture = hagrid_gesture_from_source_ref(row.get("source_ref"))
+        if gesture is None:
+            gesture = gestures.get(old_id)
+        if gesture is None:
+            if row.get("status") == "done":
+                raise RuntimeError(
+                    "HaGRID image has no verified class: " + old_id +
+                    ". Restore original download SQLite or VLM source_ref."
+                )
+            continue
+        new_id = f"{gesture}/{old_id}"
+        new_key = (dataset, new_id)
+        if new_key in records and new_key != key:
+            raise RuntimeError(
+                f"HaGRID IDs collide during migration: {old_id} -> {new_id}"
+            )
+        replacement = dict(row)
+        replacement["image_id"] = new_id
+        replacement["_legacy_image_id"] = old_id
+        del records[key]
+        records[new_key] = replacement
+        remap[key] = new_id
+    return remap
+
+
+def final_relative_path(dataset: str, image_id: str, row: dict, old_relative: Path):
+    """Keep manual filenames; canonicalize downloader-managed old filenames."""
+    if row.get("_legacy_image_id") and row.get("status") == "done":
+        return Path(dataset) / stable_name(dataset, image_id)
+    return old_relative
+
+
 def expected_source_file(source: Path, row: dict) -> Path:
     dataset, image_id = row["dataset"], row["image_id"]
     local = str(row.get("local_path") or "").replace("\\", "/")
@@ -128,6 +211,9 @@ def expected_source_file(source: Path, row: dict) -> Path:
         candidates.append(local.rsplit(marker, 1)[1])
     if original_name:
         candidates.append(original_name)
+    legacy_id = row.get("_legacy_image_id")
+    if legacy_id:
+        candidates.append(stable_name(dataset, legacy_id))
 
     for name in candidates:
         relative = Path(name)
@@ -386,8 +472,9 @@ def work_cache_relative(value: str | None):
     return Path("cache") / normalized.split(marker, 1)[1]
 
 
-def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
-    """Allow resuming a partial VLM migration only when labels match exactly."""
+def same_teacher_labels(source_db: Path, target_db: Path, id_remap=None) -> bool:
+    """Compare VLM labels, allowing deliberate HaGRID ID remapping on resume."""
+    id_remap = id_remap or {}
     fields = (
         "item_key", "dataset", "image_id", "status",
         "subject", "action", "object", "adjuncts",
@@ -401,13 +488,60 @@ def same_teacher_labels(source_db: Path, target_db: Path) -> bool:
         if "dataset" not in common or "image_id" not in common:
             return False
         projection = ", ".join(common)
-        sql = f"SELECT {projection} FROM items ORDER BY dataset,image_id"
-        return list(source.execute(sql)) == list(target.execute(sql))
+        sql = f"SELECT {projection} FROM items"
+        orig_rows = [list(row) for row in source.execute(sql)]
+        target_rows = [tuple(row) for row in target.execute(sql)]
+        for row in orig_rows:
+            dataset = row[common.index("dataset")]
+            image_id = row[common.index("image_id")]
+            replacement = id_remap.get((dataset, image_id))
+            if replacement:
+                row[common.index("image_id")] = replacement
+                if "item_key" in common:
+                    row[common.index("item_key")] = dataset + ":" + replacement
+        return sorted(tuple(row) for row in orig_rows) == sorted(target_rows)
+
+
+def rewrite_dataset_jsonl(work_dir: Path, id_remap: dict, normalized_files: dict):
+    """Update old absolute Windows image paths and remapped HaGRID item keys."""
+    for name in ("dataset.jsonl", "dataset_vlm.jsonl", "dataset_swig_corrected.jsonl"):
+        path = work_dir / name
+        if not path.is_file():
+            continue
+        temporary = path.with_suffix(path.suffix + ".migration-part")
+        changed = 0
+        with path.open(encoding="utf-8") as src, temporary.open(
+            "w", encoding="utf-8", newline="\n"
+        ) as out:
+            for lineno, raw in enumerate(src, 1):
+                if not raw.strip():
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    temporary.unlink(missing_ok=True)
+                    raise RuntimeError(f"invalid JSONL in {path}:{lineno}") from exc
+                identifier = record.get("image_id")
+                if isinstance(identifier, str) and ":" in identifier:
+                    dataset, old_id = identifier.split(":", 1)
+                    normalized = normalized_files.get((dataset, old_id))
+                    new_id = id_remap.get((dataset, old_id))
+                    if new_id:
+                        record["image_id"] = f"{dataset}:{new_id}"
+                        changed += 1
+                    if normalized:
+                        record["image_path"] = normalized.relative_to(work_dir).as_posix()
+                out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        os.replace(temporary, path)
+        if changed:
+            print(f"{name}: remapped {changed} HaGRID labels", flush=True)
 
 
 def migrate_work(source: Path, destination: Path, images: dict,
-                 original_images: dict, method: str, apply: bool):
-    """Preserve VLM labels and rebuild missing normalized JPEGs without API calls."""
+                 original_images: dict, method: str, apply: bool,
+                 id_remap: dict | None = None):
+    """Move VLM state and caches while preserving completed SVOA labels."""
+    id_remap = id_remap or {}
     if not source.is_dir():
         raise ValueError(f"work directory missing: {source}")
     db_source = source / "state.sqlite3"
@@ -419,11 +553,15 @@ def migrate_work(source: Path, destination: Path, images: dict,
             "SELECT dataset,image_id,source_image,original_path,"
             "normalized_path,status FROM items"
         ))
+    normalized_files = {}
     for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
         key = (dataset, image_id)
-        if key not in images:
+        mapped_key = (dataset, id_remap.get(key, image_id))
+        if mapped_key not in images:
             counts["unmatched_teacher_items"] += 1
         rel = work_cache_relative(normalized_path)
+        if rel is not None:
+            normalized_files[key] = destination / rel
         if status != "done":
             continue
         if rel is None:
@@ -431,11 +569,15 @@ def migrate_work(source: Path, destination: Path, images: dict,
             continue
         if (source / rel).is_file() or (destination / rel).is_file():
             counts["present_normalized_cache"] += 1
-        elif key in original_images and original_images[key].is_file():
+        elif mapped_key in original_images and original_images[mapped_key].is_file():
             counts["rebuild_normalized_locally"] += 1
         else:
             counts["unrecoverable_teacher_rows"] += 1
     counts["teacher_rows"] = len(state_rows)
+    counts["reclassified_teacher_rows"] = sum(
+        1 for dataset, image_id, *_ in state_rows
+        if (dataset, image_id) in id_remap
+    )
     target_db = destination / "state.sqlite3"
     if target_db.is_file() and target_db.resolve() != db_source.resolve():
         with sqlite3.connect(target_db) as check:
@@ -445,12 +587,14 @@ def migrate_work(source: Path, destination: Path, images: dict,
             ).fetchone()[0]
             if table:
                 existing = check.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-                if existing and not same_teacher_labels(db_source, target_db):
+                if existing and not same_teacher_labels(db_source, target_db, id_remap):
                     counts["target_state_conflict"] = existing
                 elif existing:
                     counts["resumable_teacher_rows"] = existing
     if not apply:
         return dict(counts)
+    if counts["target_state_conflict"]:
+        raise RuntimeError("destination teacher state conflicts with old labels")
     if counts["unrecoverable_teacher_rows"]:
         raise RuntimeError(
             "VLM cache cannot be recovered for "
@@ -460,17 +604,6 @@ def migrate_work(source: Path, destination: Path, images: dict,
 
     destination.mkdir(parents=True, exist_ok=True)
     target_db = destination / "state.sqlite3"
-    if target_db.is_file() and target_db.resolve() != db_source.resolve():
-        with sqlite3.connect(target_db) as check:
-            if check.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'"
-            ).fetchone()[0] and check.execute(
-                "SELECT COUNT(*) FROM items"
-            ).fetchone()[0] and not same_teacher_labels(db_source, target_db):
-                raise RuntimeError(
-                    f"{target_db}: target VLM database already contains rows; "
-                    "merge manually rather than overwrite."
-                )
     transfer_tree(
         source, destination, method, True,
         frozenset({"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", ".env"}),
@@ -487,9 +620,12 @@ def migrate_work(source: Path, destination: Path, images: dict,
         from prepare_svoa_dataset import normalize_image, DEFAULT_SIZE
 
     with sqlite3.connect(target_db) as db:
+        fields = {r[1] for r in db.execute("PRAGMA table_info(items)")}
         for dataset, image_id, source_image, original_path, normalized_path, status in state_rows:
-            key = (dataset, image_id)
-            source_image = str(images.get(key, source_image))
+            old_key = (dataset, image_id)
+            mapped_id = id_remap.get(old_key, image_id)
+            mapped_key = (dataset, mapped_id)
+            source_image = str(images.get(mapped_key, source_image))
             original_rel = work_cache_relative(original_path)
             normalized_rel = work_cache_relative(normalized_path)
             new_original = str(destination / original_rel) if original_rel else None
@@ -498,29 +634,30 @@ def migrate_work(source: Path, destination: Path, images: dict,
             if status == "done" and new_normalized:
                 norm_file = Path(new_normalized)
                 if not norm_file.is_file():
-                    normalize_image(
-                        Path(source_image), norm_file, DEFAULT_SIZE,
-                    )
+                    normalize_image(Path(source_image), norm_file, DEFAULT_SIZE)
                     hasher = hashlib.sha256()
                     with norm_file.open("rb") as stream:
                         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                             hasher.update(chunk)
                     normalized_hash = hasher.hexdigest()
-            if normalized_hash:
-                db.execute(
-                    "UPDATE items SET source_image=?,original_path=?,"
-                    "normalized_path=?,normalized_sha256=? "
-                    "WHERE dataset=? AND image_id=?",
-                    (source_image, new_original, new_normalized,
-                     normalized_hash, dataset, image_id),
-                )
-            else:
-                db.execute(
-                    "UPDATE items SET source_image=?,original_path=?,normalized_path=? "
-                    "WHERE dataset=? AND image_id=?",
-                    (source_image, new_original, new_normalized, dataset, image_id),
-                )
+            updates = {
+                "source_image": source_image,
+                "original_path": new_original,
+                "normalized_path": new_normalized,
+            }
+            if normalized_hash and "normalized_sha256" in fields:
+                updates["normalized_sha256"] = normalized_hash
+            if mapped_id != image_id:
+                updates["image_id"] = mapped_id
+                if "item_key" in fields:
+                    updates["item_key"] = f"{dataset}:{mapped_id}"
+            assignment = ",".join(f"{key}=?" for key in updates)
+            db.execute(
+                f"UPDATE items SET {assignment} WHERE dataset=? AND image_id=?",
+                (*updates.values(), dataset, image_id),
+            )
         db.commit()
+    rewrite_dataset_jsonl(destination, id_remap, normalized_files)
     return dict(counts)
 
 
@@ -530,7 +667,29 @@ def run(args) -> dict:
     if not source.is_dir():
         raise ValueError(f"source download folder does not exist: {source}")
     records, metadata = load_download_records(source)
+    gestures = hagrid_gesture_metadata(
+        args.from_work.expanduser().resolve() if args.from_work else None
+    )
+    id_remap = canonicalize_hagrid_records(records, gestures)
     files, missing, unmatched, unclassified = inventory(source, records, dest)
+    # Files recovered from filenames (no download SQLite) also need HaGRID
+    # class qualifiers. The historical teacher metadata can prove their class.
+    extra_remap = canonicalize_hagrid_records(records, gestures)
+    id_remap.update(extra_remap)
+    files = [
+        (
+            path,
+            (key[0], extra_remap.get(key, key[1])),
+            records[(key[0], extra_remap.get(key, key[1]))],
+            final_relative_path(
+                key[0], extra_remap.get(key, key[1]),
+                records[(key[0], extra_remap.get(key, key[1]))], relative,
+            ),
+        )
+        for path, key, row, relative in files
+    ]
+    unclassified = [item for item in unclassified
+                    if ("hagrid", item) not in extra_remap]
     count_by_dataset = dict(Counter(key[0] for _, key, _, _ in files))
     report = {
         "from_download": str(source), "to_download": str(dest),
@@ -551,6 +710,7 @@ def run(args) -> dict:
             1 for path, _, _, _ in files
             if path.is_relative_to(dest)
         ),
+        "reclassified_hagrid_images": len(id_remap),
     }
     image_paths = {
         key: dest / relative for _, key, _, relative in files
@@ -560,7 +720,7 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            original_images, args.method, False,
+            original_images, args.method, False, id_remap,
         )
     if (report["work"] or {}).get("target_state_conflict"):
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -607,6 +767,7 @@ def run(args) -> dict:
         copy = dict(row)
         if row.get("status") == "done":
             copy["local_path"] = str(image_paths[key].resolve())
+        copy.pop("_legacy_image_id", None)
         updated_rows.append(copy)
     merge_download_state(dest, updated_rows, metadata)
     old_status = source / "source_status.json"
@@ -626,7 +787,7 @@ def run(args) -> dict:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
             args.to_work.expanduser().resolve(), image_paths,
-            image_paths, args.method, True,
+            image_paths, args.method, True, id_remap,
         )
     report["applied"] = True
     report_path = dest / "migration_report.json"
