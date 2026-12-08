@@ -117,8 +117,23 @@ def expected_source_file(source: Path, row: dict) -> Path:
     canonical = source / dataset / stable_name(dataset, image_id)
     if canonical.is_file():
         return canonical
+
+    candidates = []
+    # Manually registered image IDs already encode the full relative path.
+    if "manual:" in image_id:
+        candidates.append(image_id.split("manual:", 1)[1])
+    # Old SQLite local_path may be absolute; retain the part *below* dataset.
+    marker = "/" + dataset + "/"
+    if marker in local:
+        candidates.append(local.rsplit(marker, 1)[1])
     if original_name:
-        alternative = source / dataset / original_name
+        candidates.append(original_name)
+
+    for name in candidates:
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        alternative = source / dataset / relative
         if alternative.is_file():
             return alternative
     return canonical
