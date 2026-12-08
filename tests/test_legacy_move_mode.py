@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 import errno
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,6 +67,11 @@ class MoveMigrationTest(unittest.TestCase):
             cached.write_text("a,b", encoding="utf-8")
             old_manifest = source / "manifest.jsonl"
             old_manifest.write_text("", encoding="utf-8")
+            (source / "source_status.json").write_text(
+                json.dumps({"sources": [
+                    {"dataset": "gqa", "directory": str(source / "gqa")}
+                ]}), encoding="utf-8",
+            )
 
             report = run(options(source, dest))
             self.assertFalse(report["applied"])
@@ -89,6 +95,9 @@ class MoveMigrationTest(unittest.TestCase):
             self.assertTrue((dest / "_cache" / "gaze.csv").is_file())
             self.assertFalse((source / "download_state.sqlite3").exists())
             self.assertFalse(old_manifest.exists())
+            self.assertFalse((source / "source_status.json").exists())
+            status = json.loads((dest / "source_status.json").read_text())
+            self.assertEqual(status["sources"][0]["directory"], str(dest / "gqa"))
             db = StateDB(dest / "download_state.sqlite3")
             try:
                 for ds in ["swig", "gqa", "hagrid"]:
