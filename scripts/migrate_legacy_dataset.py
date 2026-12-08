@@ -337,6 +337,17 @@ def migrate_work(source: Path, destination: Path, images: dict,
         else:
             counts["unrecoverable_teacher_rows"] += 1
     counts["teacher_rows"] = len(state_rows)
+    target_db = destination / "state.sqlite3"
+    if target_db.is_file() and target_db.resolve() != db_source.resolve():
+        with sqlite3.connect(target_db) as check:
+            table = check.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name='items'"
+            ).fetchone()[0]
+            if table:
+                counts["target_state_conflict"] = check.execute(
+                    "SELECT COUNT(*) FROM items"
+                ).fetchone()[0]
     if not apply:
         return dict(counts)
     if counts["unrecoverable_teacher_rows"]:
@@ -361,7 +372,7 @@ def migrate_work(source: Path, destination: Path, images: dict,
                 )
     transfer_tree(
         source, destination, method, True,
-        frozenset({"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"}),
+        frozenset({"state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", ".env"}),
     )
     if target_db.resolve() == db_source.resolve():
         print(f"Backing up VLM SQLite: {backup_database(target_db)}")
@@ -445,6 +456,9 @@ def run(args) -> dict:
             args.to_work.expanduser().resolve(), image_paths,
             original_images, args.method, False,
         )
+    if (report["work"] or {}).get("target_state_conflict"):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise RuntimeError("destination VLM state already has data; refusing to overwrite")
     if (report["work"] or {}).get("unrecoverable_teacher_rows"):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         raise RuntimeError("unrecoverable VLM cache rows; supply the original normalized cache")
