@@ -600,6 +600,19 @@ def run(args) -> dict:
             copy["local_path"] = str(image_paths[key].resolve())
         updated_rows.append(copy)
     merge_download_state(dest, updated_rows, metadata)
+    old_status = source / "source_status.json"
+    if old_status.is_file():
+        status = json.loads(old_status.read_text(encoding="utf-8"))
+        for item in status.get("sources", []):
+            if item.get("dataset") in DATASETS:
+                item["directory"] = str(dest / item["dataset"])
+        status_target = dest / "source_status.json"
+        temporary_status = dest / "source_status.json.migration-part"
+        temporary_status.write_text(
+            json.dumps(status, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_status.replace(status_target)
     if args.from_work:
         report["work"] = migrate_work(
             args.from_work.expanduser().resolve(),
@@ -621,11 +634,7 @@ def run(args) -> dict:
         for name in ("download_state.sqlite3", "download_state.sqlite3-wal",
                      "download_state.sqlite3-shm", "manifest.jsonl"):
             (source / name).unlink(missing_ok=True)
-        status = source / "source_status.json"
-        if status.is_file():
-            # Original report contains old directory strings. The next
-            # download will regenerate the authoritative source_status.json.
-            status.unlink()
+        (source / "source_status.json").unlink(missing_ok=True)
         if args.from_work:
             old_work = args.from_work.expanduser().resolve()
             new_work = args.to_work.expanduser().resolve()
