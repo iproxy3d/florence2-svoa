@@ -309,6 +309,8 @@ def transfer_tree(source: Path, destination: Path, method: str, apply: bool,
             continue
         transfer(path, destination / path.relative_to(source), method, apply)
         count += 1
+        if apply and count % 1000 == 0:
+            print(f"auxiliary files moved: {count} ({source.name})", flush=True)
     return count
 
 
@@ -589,8 +591,15 @@ def run(args) -> dict:
         return report
 
     # Transfer all files before claiming successful downloads in SQLite.
-    for source_file, key, row, relative in files:
+    print(f"Starting {args.method}: {len(files)} identified images", flush=True)
+    for index, (source_file, key, row, relative) in enumerate(files, 1):
         transfer(source_file, dest / relative, args.method, True)
+        if index % 1000 == 0 or index == len(files):
+            print(
+                f"images processed: {index}/{len(files)} "
+                f"({100.0 * index / len(files):.1f}%)",
+                flush=True,
+            )
     for folder in AUXILIARY:
         transfer_tree(source / folder, dest / folder, args.method, True)
     updated_rows = []
