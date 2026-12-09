@@ -452,15 +452,30 @@ def save_image(
     )
 
 
-def request_headers(accept: str) -> dict[str, str]:
+def request_headers(accept: str, url: str = "") -> dict[str, str]:
     headers = {
         "Accept": accept,
         "User-Agent": "svoa-dataset-builder/3.0",
     }
+    # Never send Hugging Face tokens to Flickr, public S3 or other hosts.
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    hf_host = host in {"huggingface.co", "hf.co"} or host.endswith(
+        (".huggingface.co", ".hf.co")
+    )
     token = os.environ.get("HF_TOKEN", "").strip()
-    if token:
+    if token and hf_host:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+class RateLimitedError(RuntimeError):
+    """A remote image host has returned HTTP 429; this image is not missing."""
+
+    def __init__(self, url: str, retry_after: str | None = None):
+        self.url = url
+        self.retry_after = retry_after
+        hint = f" (Retry-After: {retry_after})" if retry_after else ""
+        super().__init__(f"HTTP 429 Too Many Requests for {url}{hint}")
 
 
 def retry_delay(attempt: int) -> float:
@@ -475,7 +490,7 @@ def fetch_bytes(
     attempts: int = 5,
 ) -> bytes:
     for attempt in range(attempts):
-        request = urllib.request.Request(url, headers=request_headers(accept))
+        request = urllib.request.Request(url, headers=request_headers(accept, url))
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = response.read(maximum + 1)
@@ -545,7 +560,7 @@ def dataset_viewer_rows(
 def fetch_remote_image(url: str, timeout: float, attempts: int = 3) -> Image.Image:
     maximum = 50 * 1024 * 1024
     for attempt in range(attempts):
-        request = urllib.request.Request(url, headers=request_headers("image/*"))
+        request = urllib.request.Request(url, headers=request_headers("image/*", url))
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 content_type = response.headers.get_content_type().lower()
@@ -566,6 +581,10 @@ def fetch_remote_image(url: str, timeout: float, attempts: int = 3) -> Image.Ima
             if retryable and attempt + 1 < attempts:
                 time.sleep(retry_delay(attempt))
                 continue
+            if exc.code == 429:
+                raise RateLimitedError(
+                    url, exc.headers.get("Retry-After") if exc.headers else None
+                ) from exc
             raise RuntimeError(f"HTTP {exc.code} while downloading image") from exc
         except urllib.error.URLError as exc:
             if attempt + 1 < attempts:
@@ -599,7 +618,7 @@ def ordered_image_members(
     return [info for block in blocks for info in block]
 
 
-def retrying_zip_session():
+def retrying_zip_session(archive_url: str):
     """Give RemoteZip HTTP retries for 429, 5xx and transient connections."""
     import requests
     from requests.adapters import HTTPAdapter
@@ -616,7 +635,7 @@ def retrying_zip_session():
         respect_retry_after_header=True,
     )
     session = requests.Session()
-    session.headers.update(request_headers("application/zip"))
+    session.headers.update(request_headers("application/zip", archive_url))
     adapter = HTTPAdapter(max_retries=policy, pool_connections=1, pool_maxsize=2)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
@@ -652,7 +671,7 @@ def open_remote_archive(
         ) from exc
 
     for attempt in range(attempts):
-        session = retrying_zip_session()
+        session = retrying_zip_session(archive_url)
         try:
             archive = RemoteZip(
                 archive_url, session=session, timeout=timeout,
@@ -863,7 +882,7 @@ def download_and_extract_hagrid_annotations(
 
     target.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / "hagrid_annotations.zip.part"
-    request = urllib.request.Request(url, headers=request_headers("application/zip"))
+    request = urllib.request.Request(url, headers=request_headers("application/zip", url))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             with archive_path.open("wb") as destination:
@@ -1057,15 +1076,21 @@ def fetch_first_available_image(
     urls: list[str], timeout: float, preview_url: str = ""
 ) -> tuple[Image.Image, str]:
     errors: list[str] = []
+    rate_limited: RateLimitedError | None = None
     for url in urls:
         try:
-            # A preview host that has already rate-limited the client should not
-            # receive repeated retries. Stable Open Images storage keeps the
-            # ordinary retry policy for transient errors.
+            # Never keep retrying a Flickr preview that returned HTTP 429.
             attempts = 1 if url == preview_url else 3
             return fetch_remote_image(url, timeout, attempts=attempts), url
+        except RateLimitedError as exc:
+            rate_limited = exc
+            errors.append(f"{url}: {exc}")
         except Exception as exc:
             errors.append(f"{url}: {exc}")
+    if rate_limited is not None:
+        # A rate-limited host is not evidence that the image is unavailable.
+        # Let the caller save its current offset and stop the request burst.
+        raise rate_limited
     summary = "; ".join(errors)
     if len(summary) > 1800:
         summary = summary[:1800] + "..."
@@ -1120,6 +1145,7 @@ def download_mutual_gaze(
         image_id = get_case_insensitive(row, "ImageID", "image_id") or f"row-{offset}"
         preview_url = get_case_insensitive(row, "ImageUrl", "image_url", "url")
         source_ref = f"openimages://{image_id}"
+        advance_offset = True
         try:
             if image_id in known:
                 continue
@@ -1133,6 +1159,15 @@ def download_mutual_gaze(
             known.add(image_id)
             consecutive_errors = 0
             print(f"{dataset}: {db.success_count(dataset)}/{target} {image_id}")
+        except RateLimitedError as exc:
+            # Do not mark the image as permanently failed and do not advance
+            # the cursor. A later invocation can retry this exact CSV record.
+            advance_offset = False
+            host = urllib.parse.urlsplit(exc.url).hostname or "remote host"
+            raise RuntimeError(
+                f"mutual_gaze: {host} returned HTTP 429 at CSV offset {offset}; "
+                f"paused rather than skipping more images. Retry later. {exc}"
+            ) from exc
         except Exception as exc:
             db.record_failure(dataset, image_id, source_ref, exc)
             errors += 1
@@ -1144,8 +1179,9 @@ def download_mutual_gaze(
                     f"({errors} total, {consecutive_errors} consecutive)"
                 ) from exc
         finally:
-            offset += 1
-            db.set_offset(dataset, offset)
+            if advance_offset:
+                offset += 1
+                db.set_offset(dataset, offset)
 
     if db.success_count(dataset) < target:
         raise RuntimeError(
