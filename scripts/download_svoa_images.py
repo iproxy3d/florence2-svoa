@@ -1092,7 +1092,7 @@ def scan_offset(db: StateDB, dataset: str) -> int:
 
 def openimages_permanent_url_error(last_error: str | None) -> bool:
     """404/410 describe dead source URLs, not an entire missing image class."""
-    return bool(re.search(r"\\bHTTP (?:404|410)\\b", last_error or ""))
+    return bool(re.search(r"\bHTTP (?:404|410)\b", last_error or ""))
 
 
 def scan_openimages_offset(db: StateDB) -> tuple[int, set[str]]:
