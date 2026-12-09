@@ -468,6 +468,15 @@ def request_headers(accept: str, url: str = "") -> dict[str, str]:
     return headers
 
 
+class ImageHTTPError(RuntimeError):
+    """Image URL returned a non-rate-limit HTTP status, with a known code."""
+
+    def __init__(self, status_code: int, url: str):
+        self.status_code = status_code
+        self.url = url
+        super().__init__(f"HTTP {status_code} while downloading image")
+
+
 class RateLimitedError(RuntimeError):
     """A remote image host has returned HTTP 429; this image is not missing."""
 
@@ -585,7 +594,7 @@ def fetch_remote_image(url: str, timeout: float, attempts: int = 3) -> Image.Ima
                 raise RateLimitedError(
                     url, exc.headers.get("Retry-After") if exc.headers else None
                 ) from exc
-            raise RuntimeError(f"HTTP {exc.code} while downloading image") from exc
+            raise ImageHTTPError(exc.code, url) from exc
         except urllib.error.URLError as exc:
             if attempt + 1 < attempts:
                 time.sleep(retry_delay(attempt))
@@ -984,19 +993,18 @@ def download_openimages(
     if db.success_count("openimages") >= target:
         print(f"openimages: target already reached ({target})")
         return
-    offset = scan_offset(db, "openimages")
+    offset, dead_ids = scan_openimages_offset(db)
     known = db.successful_ids("openimages")
-    errors = 0
-    consecutive_errors = 0
+    transient_errors = 0
+    consecutive_transient_errors = 0
+    permanently_unavailable = 0
     while db.success_count("openimages") < target:
-        page_length = 100
         wrappers = dataset_viewer_rows(
-            viewer_url, dataset_name, "train", offset, page_length, timeout
+            viewer_url, dataset_name, "train", offset, 100, timeout
         )
         if not wrappers:
             raise RuntimeError(
-                "openimages: Dataset Viewer ended at offset "
-                f"{offset} before target {target}"
+                f"openimages: Dataset Viewer ended at offset {offset} before target {target}"
             )
         for wrapper in wrappers:
             index = int(wrapper.get("row_idx", offset))
@@ -1007,8 +1015,9 @@ def download_openimages(
                 continue
             url = str(row.get("url") or "").strip()
             image_id = image_id_from_url(row.get("index"), url)
+            advance_offset = True
             try:
-                if image_id in known:
+                if image_id in known or image_id in dead_ids:
                     continue
                 if not url.startswith(("http://", "https://")):
                     raise ValueError("row has no valid image URL")
@@ -1016,24 +1025,55 @@ def download_openimages(
                 item = save_image(image, "openimages", image_id, url, output_dir)
                 db.record_success(item)
                 known.add(image_id)
-                consecutive_errors = 0
+                consecutive_transient_errors = 0
                 print(
-                    f"openimages: {db.success_count('openimages')}/{target} "
-                    f"{image_id}"
+                    f"openimages: {db.success_count('openimages')}/{target} {image_id}"
                 )
+            except RateLimitedError as exc:
+                # A 429 is a temporary host-wide throttle, not a bad image.
+                # Preserve the exact CSV offset and stop the request burst.
+                advance_offset = False
+                host = urllib.parse.urlsplit(exc.url).hostname or "remote host"
+                raise RuntimeError(
+                    f"openimages: {host} returned HTTP 429 at row {index}; "
+                    "paused without skipping this row. Retry later. "
+                    f"{exc}"
+                ) from exc
+            except ImageHTTPError as exc:
+                if exc.status_code in {404, 410}:
+                    db.record_failure("openimages", image_id, url, exc)
+                    dead_ids.add(image_id)
+                    permanently_unavailable += 1
+                    # A dead individual URL is not an unavailable data source.
+                    # Do not let a run of broken Flickr links stop the scan.
+                    consecutive_transient_errors = 0
+                    if permanently_unavailable <= 3 or permanently_unavailable % 100 == 0:
+                        print(
+                            f"openimages: unavailable source URLs: "
+                            f"{permanently_unavailable} (last {image_id}: "
+                            f"HTTP {exc.status_code})",
+                            file=sys.stderr,
+                        )
+                else:
+                    db.record_failure("openimages", image_id, url, exc)
+                    transient_errors += 1
+                    consecutive_transient_errors += 1
             except Exception as exc:
                 db.record_failure("openimages", image_id, url or "missing-url", exc)
-                errors += 1
-                consecutive_errors += 1
-                print(f"openimages: skipped {image_id}: {exc}", file=sys.stderr)
-                if errors >= max_errors or consecutive_errors >= max_consecutive_errors:
-                    raise RuntimeError(
-                        f"openimages: download error threshold reached "
-                        f"({errors} total, {consecutive_errors} consecutive)"
-                    ) from exc
+                transient_errors += 1
+                consecutive_transient_errors += 1
             finally:
-                db.set_offset("openimages", index + 1)
-                offset = index + 1
+                if advance_offset:
+                    db.set_offset("openimages", index + 1)
+                    offset = index + 1
+            if (transient_errors >= max_errors or
+                    consecutive_transient_errors >= max_consecutive_errors):
+                raise RuntimeError(
+                    f"openimages: transient download error threshold reached "
+                    f"({transient_errors} total, "
+                    f"{consecutive_transient_errors} consecutive); "
+                    f"{permanently_unavailable} dead 404/410 URLs skipped"
+                )
             if db.success_count("openimages") >= target:
                 return
 
@@ -1048,6 +1088,45 @@ def scan_offset(db: StateDB, dataset: str) -> int:
         )
         return 0
     return cursor
+
+
+def openimages_permanent_url_error(last_error: str | None) -> bool:
+    """404/410 describe dead source URLs, not an entire missing image class."""
+    return bool(re.search(r"\bHTTP (?:404|410)\b", last_error or ""))
+
+
+def scan_openimages_offset(db: StateDB) -> tuple[int, set[str]]:
+    """Resume after last good offset, retrying *only* transient past failures.
+
+    The default bitmind Open Images source uses monotonically increasing
+    integer row indices as image IDs. Already-known 404/410 URLs are skipped
+    during any rescan rather than repeatedly re-requested on every launch.
+    """
+    offset = db.get_offset("openimages")
+    dead_ids: set[str] = set()
+    retry_positions: list[int] = []
+    for row in db.connection.execute(
+        "SELECT image_id,last_error FROM downloads "
+        "WHERE dataset='openimages' AND status='failed'"
+    ):
+        image_id = str(row["image_id"])
+        if openimages_permanent_url_error(row["last_error"]):
+            dead_ids.add(image_id)
+            continue
+        if image_id.isdecimal():
+            retry_positions.append(int(image_id))
+        else:
+            # Unknown alternate source ID: conservative full rescan.
+            retry_positions.append(0)
+    if retry_positions:
+        offset = min(offset, min(retry_positions))
+        print(f"openimages: resuming from transient failure at offset {offset}")
+    elif dead_ids:
+        print(
+            f"openimages: skipping {len(dead_ids)} known 404/410 URLs; "
+            f"resuming from offset {offset}"
+        )
+    return offset, dead_ids
 
 def get_case_insensitive(row: dict[str, str], *names: str) -> str:
     normalized = {key.strip().lower(): value for key, value in row.items() if key}
