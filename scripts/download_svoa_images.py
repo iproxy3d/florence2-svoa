@@ -1362,6 +1362,7 @@ def download_mutual_gaze(
     timeout: float,
     max_errors: int,
     max_consecutive_errors: int,
+    retry_failed: bool = False,
 ) -> None:
     dataset = "mutual_gaze"
     if db.success_count(dataset) >= target:
@@ -1373,7 +1374,19 @@ def download_mutual_gaze(
     if not rows:
         raise RuntimeError("mutual_gaze: CSV contains no rows")
 
-    offset = scan_offset(db, dataset)
+    if retry_failed:
+        offset = scan_offset(db, dataset)
+    else:
+        offset = db.get_offset(dataset)
+        old_failures = db.failed_count(dataset)
+        if old_failures and offset:
+            print(
+                f"mutual_gaze: continuing at saved CSV offset {offset}; "
+                f"{old_failures} historical failed IDs remain in SQLite "
+                "(not automatically retried, to avoid looping on Flickr 429). "
+                "Use --mutual-gaze-retry-failed only for an intentional rescan.",
+                flush=True,
+            )
     known = db.successful_ids(dataset)
     errors = 0
     consecutive_errors = 0
@@ -1597,6 +1610,11 @@ def build_parser() -> argparse.ArgumentParser:
              "raise if the initial sample runs out",
     )
     parser.add_argument("--mutual-gaze-csv-url", default=DEFAULT_MUTUAL_GAZE_CSV_URL)
+    parser.add_argument(
+        "--mutual-gaze-retry-failed", action="store_true",
+        help="explicitly rescan old failed Mutual Gaze rows; normally continue "
+             "from saved high-water mark to avoid revisiting old Flickr 429s",
+    )
     parser.add_argument("--easyportrait-url", default=DEFAULT_EASYPORTRAIT_URL)
     parser.add_argument("--widerface-url", default=DEFAULT_WIDERFACE_URL)
     parser.add_argument(
@@ -1732,6 +1750,7 @@ def run_dataset(
             args.request_timeout,
             args.max_errors,
             args.max_consecutive_errors,
+            retry_failed=args.mutual_gaze_retry_failed,
         )
     else:
         raise AssertionError(f"unsupported dataset: {dataset}")
