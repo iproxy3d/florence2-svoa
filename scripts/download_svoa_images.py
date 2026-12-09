@@ -1067,7 +1067,7 @@ def download_openimages_cvdf(
         return
     cache = load_cvdf_train_ids(
         output_dir / "_cache" / "openimages_cvdf_train_ids.txt",
-        metadata_url, max(candidate_limit, target), timeout,
+        metadata_url, candidate_limit, timeout,
     )
     offset_key = "openimages_cvdf"
     offset = db.get_offset(offset_key)
