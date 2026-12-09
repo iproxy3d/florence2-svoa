@@ -618,7 +618,7 @@ def ordered_image_members(
     return [info for block in blocks for info in block]
 
 
-def retrying_zip_session():
+def retrying_zip_session(archive_url: str):
     """Give RemoteZip HTTP retries for 429, 5xx and transient connections."""
     import requests
     from requests.adapters import HTTPAdapter
@@ -635,7 +635,7 @@ def retrying_zip_session():
         respect_retry_after_header=True,
     )
     session = requests.Session()
-    session.headers.update(request_headers("application/zip", url))
+    session.headers.update(request_headers("application/zip", archive_url))
     adapter = HTTPAdapter(max_retries=policy, pool_connections=1, pool_maxsize=2)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
@@ -671,7 +671,7 @@ def open_remote_archive(
         ) from exc
 
     for attempt in range(attempts):
-        session = retrying_zip_session()
+        session = retrying_zip_session(archive_url)
         try:
             archive = RemoteZip(
                 archive_url, session=session, timeout=timeout,
