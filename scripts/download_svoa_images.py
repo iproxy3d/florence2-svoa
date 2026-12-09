@@ -75,6 +75,13 @@ DEFAULT_SWIG_URL = (
 )
 DEFAULT_GQA_DATASET = "wliafe/GQA200"
 DEFAULT_OPENIMAGES_DATASET = "bitmind/open-images-v7"
+DEFAULT_OPENIMAGES_CVDF_TRAIN_IDS = (
+    "https://storage.googleapis.com/openimages/2018_04/train/"
+    "train-images-boxable-with-rotation.csv"
+)
+DEFAULT_OPENIMAGES_CVDF_S3 = (
+    "https://open-images-dataset.s3.amazonaws.com/train"
+)
 DEFAULT_DATASET_VIEWER_URL = "https://datasets-server.huggingface.co/rows"
 DEFAULT_MUTUAL_GAZE_CSV_URL = (
     "https://raw.githubusercontent.com/"
@@ -980,6 +987,157 @@ def download_gqa(
                 return
 
 
+
+def load_cvdf_train_ids(
+    cache_path: Path, source_url: str, candidate_limit: int, timeout: float,
+) -> Path:
+    """Save only official Open Images train IDs; never download the entire metadata.
+
+    Google's train-images-boxable-with-rotation.csv is hundreds of MB. Fetch
+    just the first candidate_limit rows, then stop reading and close the HTTP
+    connection. The compact line-oriented ID cache is a few MB and reusable.
+    """
+    if cache_path.is_file():
+        with cache_path.open(encoding="utf-8") as file:
+            existing = sum(1 for line in file if line.strip())
+        if existing >= candidate_limit:
+            return cache_path
+        print(
+            f"openimages CVDF: cached {existing} candidates, "
+            f"expanding to {candidate_limit}", flush=True,
+        )
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_path.with_suffix(cache_path.suffix + ".part")
+    temporary.unlink(missing_ok=True)
+    request = urllib.request.Request(
+        source_url, headers=request_headers("text/csv", source_url),
+    )
+    count = 0
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            # TextIOWrapper yields CSV records without buffering the full
+            # 600+ MB upstream metadata CSV in memory or on disk.
+            import io
+            reader = csv.DictReader(
+                io.TextIOWrapper(response, encoding="utf-8-sig", newline="")
+            )
+            if "ImageID" not in (reader.fieldnames or []):
+                raise ValueError(
+                    "official Open Images metadata has no ImageID column"
+                )
+            with temporary.open("w", encoding="ascii", newline="\n") as out:
+                for record in reader:
+                    image_id = str(record.get("ImageID", "")).strip().lower()
+                    if not re.fullmatch(r"[a-f0-9]{16}", image_id):
+                        continue
+                    out.write(image_id + "\n")
+                    count += 1
+                    if count % 25000 == 0:
+                        print(
+                            f"openimages CVDF: {count} official IDs indexed",
+                            flush=True,
+                        )
+                    if count >= candidate_limit:
+                        break
+        if not count:
+            raise RuntimeError("no valid official Open Images train IDs found")
+        temporary.replace(cache_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(
+        f"openimages CVDF: cached {count} official image IDs in {cache_path}",
+        flush=True,
+    )
+    return cache_path
+
+
+def download_openimages_cvdf(
+    db: StateDB, output_dir: Path, target: int, metadata_url: str,
+    s3_url: str, timeout: float, candidate_limit: int,
+    max_errors: int, max_consecutive_errors: int,
+) -> None:
+    """Download only needed images from CVDF by their real Open Images IDs.
+
+    CVDF and legacy bitmind rows share the dataset quota, but use separate ID
+    namespaces (train/<16-hex> vs numeric) and separate resume offsets.
+    """
+    total = db.success_count("openimages")
+    if total >= target:
+        print(f"openimages: target already reached ({target})")
+        return
+    cache = load_cvdf_train_ids(
+        output_dir / "_cache" / "openimages_cvdf_train_ids.txt",
+        metadata_url, candidate_limit, timeout,
+    )
+    offset_key = "openimages_cvdf"
+    offset = db.get_offset(offset_key)
+    known = db.successful_ids("openimages")
+    errors = 0
+    consecutive_errors = 0
+    visited = 0
+    with cache.open("r", encoding="ascii") as file:
+        for index, raw in enumerate(file):
+            if index < offset:
+                continue
+            image_id = raw.strip()
+            if not re.fullmatch(r"[a-f0-9]{16}", image_id):
+                raise RuntimeError(
+                    f"invalid official Open Images ID at cache line {index + 1}"
+                )
+            key = f"train/{image_id}"
+            url = f"{s3_url.rstrip('/')}/{image_id}.jpg"
+            advance = True
+            try:
+                if key in known:
+                    continue
+                image = fetch_remote_image(url, timeout)
+                item = save_image(image, "openimages", key, url, output_dir)
+                db.record_success(item)
+                known.add(key)
+                consecutive_errors = 0
+                print(f"openimages (CVDF): {db.success_count('openimages')}/{target} {key}")
+            except RateLimitedError as exc:
+                advance = False
+                raise RuntimeError(
+                    f"openimages CVDF: HTTP 429 at image {key}; "
+                    "paused without losing progress. Retry later. "
+                    f"{exc}"
+                ) from exc
+            except ImageHTTPError as exc:
+                if exc.status_code in {404, 410}:
+                    db.record_failure("openimages", key, url, exc)
+                    if index < offset + 3 or index % 100 == 0:
+                        print(
+                            f"openimages CVDF: unavailable {key}: HTTP {exc.status_code}",
+                            file=sys.stderr,
+                        )
+                    consecutive_errors = 0
+                else:
+                    # Do not silently skip a transient S3 failure; next run
+                    # retries this exact ID, rather than moving to the next.
+                    advance = False
+                    raise RuntimeError(
+                        f"openimages CVDF: interrupted at {key}: {exc}"
+                    ) from exc
+            except (OSError, RuntimeError, ValueError) as exc:
+                # Any unknown download/decode problem must remain retryable.
+                advance = False
+                raise RuntimeError(
+                    f"openimages CVDF: interrupted at {key}: {exc}"
+                ) from exc
+            finally:
+                if advance:
+                    db.set_offset(offset_key, index + 1)
+            visited += 1
+            if db.success_count("openimages") >= target:
+                return
+    raise RuntimeError(
+        f"openimages CVDF: cached {visited} candidates exhausted; "
+        f"{db.success_count('openimages')}/{target} images. "
+        "Increase --openimages-cvdf-candidate-limit and retry."
+    )
+
+
 def download_openimages(
     db: StateDB,
     output_dir: Path,
@@ -1421,6 +1579,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--swig-url", default=DEFAULT_SWIG_URL)
     parser.add_argument("--gqa-dataset", default=DEFAULT_GQA_DATASET)
     parser.add_argument("--openimages-dataset", default=DEFAULT_OPENIMAGES_DATASET)
+    parser.add_argument(
+        "--openimages-source", choices=("cvdf", "bitmind"), default="cvdf",
+        help="official CVDF image storage (default), or legacy BitMind/Flickr URLs",
+    )
+    parser.add_argument(
+        "--openimages-cvdf-ids-url", default=DEFAULT_OPENIMAGES_CVDF_TRAIN_IDS,
+        help="official Open Images train image metadata CSV (for CVDF)",
+    )
+    parser.add_argument(
+        "--openimages-cvdf-s3-url", default=DEFAULT_OPENIMAGES_CVDF_S3,
+        help="CVDF train images endpoint (for CVDF)",
+    )
+    parser.add_argument(
+        "--openimages-cvdf-candidate-limit", type=int, default=250000,
+        help="cache this many official image IDs (not full metadata); "
+             "raise if the initial sample runs out",
+    )
     parser.add_argument("--mutual-gaze-csv-url", default=DEFAULT_MUTUAL_GAZE_CSV_URL)
     parser.add_argument("--easyportrait-url", default=DEFAULT_EASYPORTRAIT_URL)
     parser.add_argument("--widerface-url", default=DEFAULT_WIDERFACE_URL)
@@ -1528,16 +1703,26 @@ def run_dataset(
             args.max_consecutive_errors,
         )
     elif dataset == "openimages":
-        download_openimages(
-            db,
-            output_dir,
-            target,
-            args.openimages_dataset,
-            args.dataset_viewer_url,
-            args.request_timeout,
-            args.max_errors,
-            args.max_consecutive_errors,
-        )
+        if args.openimages_source == "cvdf":
+            download_openimages_cvdf(
+                db, output_dir, target,
+                args.openimages_cvdf_ids_url,
+                args.openimages_cvdf_s3_url,
+                args.request_timeout,
+                args.openimages_cvdf_candidate_limit,
+                args.max_errors, args.max_consecutive_errors,
+            )
+        else:
+            download_openimages(
+                db,
+                output_dir,
+                target,
+                args.openimages_dataset,
+                args.dataset_viewer_url,
+                args.request_timeout,
+                args.max_errors,
+                args.max_consecutive_errors,
+            )
     elif dataset == "mutual_gaze":
         download_mutual_gaze(
             db,
@@ -1571,6 +1756,8 @@ def main() -> int:
         raise SystemExit("--archive-shuffle-block-size cannot be negative")
     if args.request_timeout <= 0:
         raise SystemExit("--request-timeout must be positive")
+    if args.openimages_cvdf_candidate_limit < 1:
+        raise SystemExit("--openimages-cvdf-candidate-limit must be positive")
 
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
