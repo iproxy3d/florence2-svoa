@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -482,6 +483,10 @@ class ImageHTTPError(RuntimeError):
         self.status_code = status_code
         self.url = url
         super().__init__(f"HTTP {status_code} while downloading image")
+
+
+class ImageLocationsUnavailable(RuntimeError):
+    """All candidate locations returned permanent HTTP 404/410."""
 
 
 class RateLimitedError(RuntimeError):
@@ -1295,15 +1300,17 @@ def get_case_insensitive(row: dict[str, str], *names: str) -> str:
     return ""
 
 
-def mutual_gaze_image_urls(image_id: str, preview_url: str) -> list[str]:
-    """Return stable Open Images URLs before the rate-limited preview URL."""
+def mutual_gaze_image_urls(
+    image_id: str, preview_url: str, *, include_flickr: bool = True
+) -> list[str]:
+    """Return official CVDF endpoints; use Flickr only when explicitly enabled."""
     encoded_id = urllib.parse.quote(image_id, safe="")
     candidates = [
         f"https://open-images-dataset.s3.amazonaws.com/train/{encoded_id}.jpg",
         f"https://open-images-dataset.s3.amazonaws.com/validation/{encoded_id}.jpg",
         f"https://open-images-dataset.s3.amazonaws.com/test/{encoded_id}.jpg",
     ]
-    if preview_url.startswith(("http://", "https://")):
+    if include_flickr and preview_url.startswith(("http://", "https://")):
         candidates.append(preview_url)
     # Preserve priority while avoiding a duplicate preview URL.
     return list(dict.fromkeys(candidates))
@@ -1313,6 +1320,7 @@ def fetch_first_available_image(
     urls: list[str], timeout: float, preview_url: str = ""
 ) -> tuple[Image.Image, str]:
     errors: list[str] = []
+    unavailable = 0
     rate_limited: RateLimitedError | None = None
     for url in urls:
         try:
@@ -1321,6 +1329,10 @@ def fetch_first_available_image(
             return fetch_remote_image(url, timeout, attempts=attempts), url
         except RateLimitedError as exc:
             rate_limited = exc
+            errors.append(f"{url}: {exc}")
+        except ImageHTTPError as exc:
+            if exc.status_code in {404, 410}:
+                unavailable += 1
             errors.append(f"{url}: {exc}")
         except Exception as exc:
             errors.append(f"{url}: {exc}")
@@ -1331,6 +1343,8 @@ def fetch_first_available_image(
     summary = "; ".join(errors)
     if len(summary) > 1800:
         summary = summary[:1800] + "..."
+    if urls and unavailable == len(urls):
+        raise ImageLocationsUnavailable(f"all image locations 404/410: {summary}")
     raise RuntimeError(f"all image locations failed: {summary}")
 
 
@@ -1354,6 +1368,86 @@ def load_mutual_gaze_rows(
     return [dict(row) for row in csv.DictReader(StringIO(text))]
 
 
+
+def reuse_local_openimages_for_mutual_gaze(
+    db: StateDB, output_dir: Path, rows: list[dict[str, str]],
+) -> int:
+    """Hard-link identical Open Images photos by official ImageID, without GB copies.
+
+    This pass checks the *entire* Mutual Gaze CSV, not only rows after the
+    high-water cursor. It can recover previous missing IDs using the user's
+    already downloaded Open Images CVDF files. The annotation remains under
+    mutual_gaze; only the underlying photograph is reused.
+    """
+    dataset = "mutual_gaze"
+    openimages_root = (output_dir / "openimages").resolve()
+    available: dict[str, tuple[Path, int, int, str]] = {}
+    for entry in db.connection.execute(
+        "SELECT image_id, local_path, width, height, source_ref "
+        "FROM downloads WHERE dataset='openimages' AND status='done'"
+    ):
+        identifier = str(entry["image_id"])
+        if not re.fullmatch(r"(?:train|validation|test)/[a-fA-F0-9]{16}", identifier):
+            continue
+        path = Path(str(entry["local_path"] or "")).resolve()
+        if not path.is_file() or not path.is_relative_to(openimages_root):
+            continue
+        available[identifier.split("/", 1)[1].lower()] = (
+            path, int(entry["width"]), int(entry["height"]), identifier,
+        )
+
+    if not available:
+        return 0
+    existing = db.successful_ids(dataset)
+    dest_dir = output_dir / dataset
+    linked = 0
+    for record in rows:
+        image_id = get_case_insensitive(record, "ImageID", "image_id").strip()
+        if image_id in existing or image_id.lower() not in available:
+            continue
+        original, width, height, original_id = available[image_id.lower()]
+        destination = dest_dir / stable_name(dataset, image_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink():
+            raise RuntimeError(
+                f"mutual_gaze: refusing to replace unexpected symlink {destination}"
+            )
+        if destination.exists():
+            if not os.path.samefile(original, destination):
+                raise RuntimeError(
+                    f"mutual_gaze: managed image path conflict at {destination}"
+                )
+        else:
+            try:
+                os.link(original, destination)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # A cross-device mount cannot hard-link: copy only one image
+                # at a time, never an entire dataset.
+                temporary = destination.with_suffix(".jpg.part")
+                try:
+                    shutil.copy2(original, temporary)
+                    os.replace(temporary, destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        db.record_success(DownloadedImage(
+            dataset=dataset,
+            image_id=image_id,
+            source_ref=f"local-openimages://{original_id}",
+            local_path=destination, width=width, height=height,
+        ))
+        existing.add(image_id)
+        linked += 1
+    if linked:
+        print(
+            f"mutual_gaze: reused {linked} existing Open Images photos "
+            "via hard links where possible (no repeat downloads)",
+            flush=True,
+        )
+    return linked
+
+
 def download_mutual_gaze(
     db: StateDB,
     output_dir: Path,
@@ -1363,6 +1457,7 @@ def download_mutual_gaze(
     max_errors: int,
     max_consecutive_errors: int,
     retry_failed: bool = False,
+    source: str = "cvdf-flickr",
 ) -> None:
     dataset = "mutual_gaze"
     if db.success_count(dataset) >= target:
@@ -1373,6 +1468,9 @@ def download_mutual_gaze(
     )
     if not rows:
         raise RuntimeError("mutual_gaze: CSV contains no rows")
+    reuse_local_openimages_for_mutual_gaze(db, output_dir, rows)
+    if db.success_count(dataset) >= target:
+        return
 
     if retry_failed:
         offset = scan_offset(db, dataset)
@@ -1390,6 +1488,7 @@ def download_mutual_gaze(
     known = db.successful_ids(dataset)
     errors = 0
     consecutive_errors = 0
+    cvdf_unavailable = 0
     while offset < len(rows) and db.success_count(dataset) < target:
         row = rows[offset]
         image_id = get_case_insensitive(row, "ImageID", "image_id") or f"row-{offset}"
@@ -1400,9 +1499,11 @@ def download_mutual_gaze(
             if image_id in known:
                 continue
             image, source_ref = fetch_first_available_image(
-                mutual_gaze_image_urls(image_id, preview_url),
+                mutual_gaze_image_urls(
+                    image_id, preview_url, include_flickr=(source == "cvdf-flickr")
+                ),
                 timeout,
-                preview_url=preview_url,
+                preview_url=preview_url if source == "cvdf-flickr" else "",
             )
             item = save_image(image, dataset, image_id, source_ref, output_dir)
             db.record_success(item)
@@ -1418,6 +1519,18 @@ def download_mutual_gaze(
                 f"mutual_gaze: {host} returned HTTP 429 at CSV offset {offset}; "
                 f"paused rather than skipping more images. Retry later. {exc}"
             ) from exc
+        except ImageLocationsUnavailable as exc:
+            # The official CVDF only mirrors the box-annotated subset; a
+            # missing ImageID is not a network failure and should not stop
+            # our scan after 15 consecutive genuine 404s.
+            db.record_failure(dataset, image_id, source_ref, exc)
+            cvdf_unavailable += 1
+            consecutive_errors = 0
+            if cvdf_unavailable <= 3 or cvdf_unavailable % 100 == 0:
+                print(
+                    f"mutual_gaze: {cvdf_unavailable} CSV images absent from CVDF "
+                    f"(last ID {image_id}); continuing", file=sys.stderr
+                )
         except Exception as exc:
             db.record_failure(dataset, image_id, source_ref, exc)
             errors += 1
@@ -1436,7 +1549,9 @@ def download_mutual_gaze(
     if db.success_count(dataset) < target:
         raise RuntimeError(
             f"mutual_gaze: CSV ended before target {target}; "
-            f"only {db.success_count(dataset)} images were downloaded"
+            f"{db.success_count(dataset)} unique images available locally; "
+            f"{cvdf_unavailable} CSV image references missing from CVDF "
+            "in this run. The train CSV is not a guaranteed image mirror."
         )
 
 
@@ -1611,6 +1726,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mutual-gaze-csv-url", default=DEFAULT_MUTUAL_GAZE_CSV_URL)
     parser.add_argument(
+        "--mutual-gaze-source",
+        choices=("cvdf", "cvdf-flickr"),
+        default="cvdf",
+        help="CVDF only, with local Open Images reuse (default), or CVDF plus "
+             "legacy rate-limited Flickr fallback",
+    )
+    parser.add_argument(
         "--mutual-gaze-retry-failed", action="store_true",
         help="explicitly rescan old failed Mutual Gaze rows; normally continue "
              "from saved high-water mark to avoid revisiting old Flickr 429s",
@@ -1751,6 +1873,7 @@ def run_dataset(
             args.max_errors,
             args.max_consecutive_errors,
             retry_failed=args.mutual_gaze_retry_failed,
+            source=args.mutual_gaze_source,
         )
     else:
         raise AssertionError(f"unsupported dataset: {dataset}")
@@ -1797,6 +1920,15 @@ def main() -> int:
             )
         for dataset in args.datasets:
             db.assert_existing_files(dataset, output_dir)
+            if dataset == "mutual_gaze":
+                # Recover any hard link created just before a previous process
+                # was interrupted, ahead of the generic unregistered-file guard.
+                rows = load_mutual_gaze_rows(
+                    args.mutual_gaze_csv_url,
+                    output_dir / "_cache" / "mutual_gaze_train.csv",
+                    args.request_timeout,
+                )
+                reuse_local_openimages_for_mutual_gaze(db, output_dir, rows)
             register_manual_images(dataset, output_dir, db)
             if dataset == "hagrid":
                 before = hagrid_selected_success_count(
