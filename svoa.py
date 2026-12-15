@@ -205,6 +205,16 @@ def command_prepare(args: argparse.Namespace, extra: Sequence[str]) -> None:
             f"{hagrid_annotations}"
         )
 
+    if args.unique_all:
+        # Offline, no external API calls: build a deduplicated full manifest.
+        # It preserves all original source records and duplicate relationships,
+        # and reuses SHA256 hashes across subsequent invocations.
+        run_script(
+            "build_unique_svoa_manifest.py",
+            ["--manifest", manifest, "--work-dir", work_dir],
+        )
+        manifest = work_dir / "unique_manifest.jsonl"
+
     vlm_dataset = work_dir / "dataset_vlm.jsonl"
     swig_dataset = work_dir / "dataset_swig_corrected.jsonl"
     final_dataset = work_dir / "dataset.jsonl"
@@ -220,7 +230,11 @@ def command_prepare(args: argparse.Namespace, extra: Sequence[str]) -> None:
             "--output",
             vlm_dataset,
             "--limit-per-dataset",
-            str(args.limit_per_dataset),
+            "0" if args.unique_all else str(args.limit_per_dataset),
+            *(
+                ["--active-manifest-only", "--reuse-duplicate-labels"]
+                if args.unique_all else []
+            ),
             *extra,
         ],
     )
@@ -301,6 +315,12 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     prepare.add_argument("--env-file", type=Path, default=Path(".env"))
     prepare.add_argument("--limit-per-dataset", type=int, default=5000)
+    prepare.add_argument(
+        "--unique-all", action="store_true",
+        help="deduplicate all downloaded photos, preserve every source alias "
+             "and previous VLM labels, then annotate every unique photo "
+             "without an artificial per-dataset quota",
+    )
 
     train = subparsers.add_parser("train", help="train Florence-2 on dataset.jsonl")
     train.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
