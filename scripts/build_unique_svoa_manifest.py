@@ -192,26 +192,94 @@ def _write_atomic(path: Path, records: list[dict[str, Any]]) -> None:
 
 def _cached_teacher_groups(
     state_path: Path, groups: list[list[dict[str, Any]]],
-) -> dict[str, int]:
+) -> dict[str, Any]:
+    """Read-only legacy teacher audit by exact item key AND original-byte hash.
+
+    The historic item_key may differ from today's dataset:ImageID after
+    migration. Matching by source_sha256 restores evidence for the original
+    exact photo without guessing an ID or trusting mutable source paths.
+    """
+    default = {
+        "previously_labelled_groups_any_teacher": 0,
+        "primary_previously_labelled_any_teacher": 0,
+        "previously_labelled_groups_exact_key": 0,
+        "previously_labelled_groups_by_source_sha256": 0,
+        "teacher_state_done": 0,
+        "teacher_state_done_with_sha256": 0,
+        "teacher_state_done_normalized_file_present": 0,
+        "teacher_state_done_normalized_file_missing": 0,
+        "teacher_state_done_unmatched_by_key_or_sha256": 0,
+        "teacher_state_done_unmatched_examples": [],
+        "teacher_state_done_by_model_prompt": {},
+    }
     if not state_path.is_file():
-        return {"previously_labelled_groups_any_teacher": 0,
-                "primary_previously_labelled_any_teacher": 0}
+        return default
+
     with sqlite3.connect(f"file:{state_path.resolve()}?mode=ro", uri=True) as db:
         try:
-            done = {str(key) for (key,) in db.execute(
-                "SELECT item_key FROM items WHERE status='done'"
-            )}
+            rows = list(db.execute(
+                "SELECT item_key, source_sha256, normalized_path, "
+                "teacher_model, prompt_version FROM items WHERE status='done'"
+            ))
         except sqlite3.OperationalError:
-            return {"previously_labelled_groups_any_teacher": 0,
-                    "primary_previously_labelled_any_teacher": 0}
-    return {
-        "previously_labelled_groups_any_teacher": sum(
-            any(item["_key"] in done for item in group) for group in groups
-        ),
-        "primary_previously_labelled_any_teacher": sum(
-            group[0]["_key"] in done for group in groups
-        ),
-    }
+            return default
+
+    done_keys: set[str] = set()
+    done_hashes: set[str] = set()
+    done_rows: list[tuple[str, str]] = []
+    by_model_prompt = Counter()
+    normalized_present = 0
+    unmatched_examples = []
+    for key, raw_sha, normalized, teacher, prompt in rows:
+        key = str(key)
+        digest = str(raw_sha or "").lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            digest = ""
+        done_keys.add(key)
+        if digest:
+            done_hashes.add(digest)
+        done_rows.append((key, digest))
+        by_model_prompt[f"{teacher or '(unknown)'} | {prompt or '(unknown)'}"] += 1
+        if normalized and Path(str(normalized)).is_file():
+            normalized_present += 1
+
+    canonical_keys = {group[0]["_key"] for group in groups}
+    all_keys = {item["_key"] for group in groups for item in group}
+    all_hashes = {item["_sha256"] for group in groups for item in group}
+    exact = 0
+    sha_only = 0
+    main_exact = 0
+    for group in groups:
+        keys = {item["_key"] for item in group}
+        hashes = {item["_sha256"] for item in group}
+        is_exact = not done_keys.isdisjoint(keys)
+        is_sha = not done_hashes.isdisjoint(hashes)
+        if is_exact:
+            exact += 1
+        elif is_sha:
+            sha_only += 1
+        if group[0]["_key"] in done_keys:
+            main_exact += 1
+
+    unmatched = [
+        key for key, digest in done_rows
+        if key not in all_keys and (not digest or digest not in all_hashes)
+    ]
+    default.update({
+        "previously_labelled_groups_any_teacher": exact + sha_only,
+        "primary_previously_labelled_any_teacher": main_exact,
+        "previously_labelled_groups_exact_key": exact,
+        "previously_labelled_groups_by_source_sha256": sha_only,
+        "teacher_state_done": len(rows),
+        "teacher_state_done_with_sha256": sum(bool(d) for _, d in done_rows),
+        "teacher_state_done_normalized_file_present": normalized_present,
+        "teacher_state_done_normalized_file_missing": len(rows) - normalized_present,
+        "teacher_state_done_unmatched_by_key_or_sha256": len(unmatched),
+        "teacher_state_done_unmatched_examples": unmatched[:12],
+        "teacher_state_done_by_model_prompt": dict(sorted(by_model_prompt.items())),
+    })
+    return default
+
 
 
 def build(
@@ -308,7 +376,14 @@ def build(
             k: v for k, v in canonical.items()
             if not k.startswith("_")
         }
+        # The original bytes were already hashed while building this report.
+        # Store verified digests so older VLM labels can be reconciled by
+        # source_sha256 even if migration changed every dataset:image_id.
+        entry["dedup_sha256"] = canonical["_sha256"]
         if aliases:
+            entry["dedup_group_sha256"] = sorted({
+                item["_sha256"] for item in group
+            })
             entry["duplicate_aliases"] = aliases
             entry["original_datasets"] = sorted({
                 item["dataset"] for item in group
