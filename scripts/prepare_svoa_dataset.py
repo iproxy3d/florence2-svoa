@@ -546,69 +546,147 @@ def reuse_previous_teacher_labels(
     db: StateDB,
     teacher_model: str,
     prompt_version: str,
+    *,
+    strict_legacy_protection: bool = True,
 ) -> int:
-    """Reuse old VLM teacher output from an alias of the *same* photograph.
+    """Recover previously paid teacher labels after dataset ID migration.
 
-    Only entries from a manifest constructed by build_unique_svoa_manifest
-    should use this option. Source-specific official corrections run *after*
-    VLM export: the SWiG/HaGRID canonical identity is retained.
+    Use only verified duplicate aliases or the original image's SHA-256
+    produced by the offline unique manifest. No guesses based on filenames,
+    perceptual similarity or normalized image hashes are made.
     """
-    reused = 0
+    reusable_by_sha: dict[str, list[sqlite3.Row]] = {}
+    for previous in db.connection.execute(
+        "SELECT * FROM items WHERE status='done' "
+        "AND teacher_model=? AND prompt_version=? "
+        "AND source_sha256 IS NOT NULL",
+        (teacher_model, prompt_version),
+    ):
+        digest = str(previous["source_sha256"]).lower()
+        if re.fullmatch(r"[a-f0-9]{64}", digest):
+            reusable_by_sha.setdefault(digest, []).append(previous)
+
+    reused_by_alias = 0
+    reused_by_sha = 0
+    ambiguous = 0
+    changed_photo = []
+    reused_keys = set()
+
     for item in items:
-        aliases = item.metadata.get("duplicate_aliases")
-        if not isinstance(aliases, list) or not aliases:
-            continue
         target = db.get(item.key)
         if (
             target["status"] == "done"
             and target["teacher_model"] == teacher_model
             and target["prompt_version"] == prompt_version
         ):
+            # A matching key must still point at the same actual source photo.
+            # Otherwise a migrated ID collision could silently poison labels.
+            known_sha = str(target["source_sha256"] or "").lower()
+            valid_hashes = item.metadata.get("dedup_group_sha256") or [
+                item.metadata.get("dedup_sha256")
+            ]
+            if (
+                known_sha and isinstance(valid_hashes, list)
+                and any(valid_hashes) and known_sha not in valid_hashes
+            ):
+                changed_photo.append(item.key)
             continue
-        for key in aliases:
-            if not isinstance(key, str):
-                continue
+
+        aliases = item.metadata.get("duplicate_aliases")
+        alias_keys = [key for key in aliases if isinstance(key, str)] if isinstance(aliases, list) else []
+        # The same identity can be stored under a different historic image_id.
+        # This is the important migration recovery path for thousands of rows.
+        digests = item.metadata.get("dedup_group_sha256") or [
+            item.metadata.get("dedup_sha256")
+        ]
+        candidates: dict[str, sqlite3.Row] = {}
+        for key in alias_keys:
             try:
                 previous = db.get(key)
             except KeyError:
                 continue
             if (
-                previous["status"] != "done"
-                or previous["teacher_model"] != teacher_model
-                or previous["prompt_version"] != prompt_version
-                or not previous["normalized_path"]
-                or not Path(previous["normalized_path"]).is_file()
+                previous["status"] == "done"
+                and previous["teacher_model"] == teacher_model
+                and previous["prompt_version"] == prompt_version
             ):
-                continue
-            # Reuse the pre-correction teacher label, never a post-SWiG or
-            # post-HaGRID corrected action belonging to a different source.
-            db.update(
-                item.key,
-                status="done",
-                original_path=previous["original_path"],
-                normalized_path=previous["normalized_path"],
-                source_sha256=previous["source_sha256"],
-                normalized_sha256=previous["normalized_sha256"],
-                original_width=previous["original_width"],
-                original_height=previous["original_height"],
-                subject=previous["subject"],
-                action=previous["action"],
-                object=previous["object"],
-                adjuncts=previous["adjuncts"],
-                raw_response=previous["raw_response"],
-                teacher_model=teacher_model,
-                prompt_version=prompt_version,
-                last_error=None,
-            )
-            reused += 1
-            break
-    if reused:
-        print(
-            f"reused {reused} existing VLM teacher labels for canonical "
-            "photos without extra API requests",
-            flush=True,
+                candidates[key] = previous
+        if isinstance(digests, list):
+            for digest in digests:
+                if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+                    for previous in reusable_by_sha.get(digest, []):
+                        candidates[str(previous["item_key"])] = previous
+
+        valid = [
+            previous for previous in candidates.values()
+            if previous["normalized_path"]
+            and Path(str(previous["normalized_path"])).is_file()
+            and all(previous[field] for field in FIELDS)
+        ]
+        if not valid:
+            continue
+        labels = {
+            tuple(str(previous[field]) for field in FIELDS)
+            for previous in valid
+        }
+        if len(labels) != 1:
+            ambiguous += 1
+            continue
+        valid.sort(key=lambda previous: (
+            str(previous["item_key"]) not in alias_keys,
+            str(previous["item_key"]),
+        ))
+        previous = valid[0]
+        db.update(
+            item.key,
+            status="done",
+            original_path=previous["original_path"],
+            normalized_path=previous["normalized_path"],
+            source_sha256=previous["source_sha256"],
+            normalized_sha256=previous["normalized_sha256"],
+            original_width=previous["original_width"],
+            original_height=previous["original_height"],
+            subject=previous["subject"],
+            action=previous["action"],
+            object=previous["object"],
+            adjuncts=previous["adjuncts"],
+            raw_response=previous["raw_response"],
+            teacher_model=teacher_model,
+            prompt_version=prompt_version,
+            last_error=None,
         )
-    return reused
+        reused_keys.add(item.key)
+        if str(previous["item_key"]) in alias_keys:
+            reused_by_alias += 1
+        else:
+            reused_by_sha += 1
+
+    # Check before API requests: if the underlying photo changed without an
+    # ID change, even an old status='done' must not be trusted automatically.
+    if changed_photo and strict_legacy_protection:
+        raise RuntimeError(
+            "existing VLM labels have mismatched source_sha256 for "
+            f"{len(changed_photo)} canonical images; example: "
+            f"{changed_photo[:5]}. Investigate before paid API calls."
+        )
+
+    print(
+        f"VLM teacher cache reconciliation: existing hash matches "
+        f"(model={teacher_model}, prompt={prompt_version}); "
+        f"reused by alias={reused_by_alias}; "
+        f"reused by source_sha256={reused_by_sha}; "
+        f"ambiguous labels={ambiguous}; "
+        f"stale source_sha256={len(changed_photo)}",
+        flush=True,
+    )
+    if ambiguous:
+        print(
+            "warning: skipped groups where the same photo has conflicting "
+            "previous SVOA labels; review those groups separately",
+            file=sys.stderr,
+        )
+    return reused_by_alias + reused_by_sha
+
 
 
 def selected_items(
