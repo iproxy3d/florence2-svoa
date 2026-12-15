@@ -214,6 +214,36 @@ def command_prepare(args: argparse.Namespace, extra: Sequence[str]) -> None:
             ["--manifest", manifest, "--work-dir", work_dir],
         )
         manifest = work_dir / "unique_manifest.jsonl"
+        # Verify the historic teacher cache *before* any new paid API calls.
+        # Old VLM item keys may have changed during dataset migration.
+        prior_teacher_state = work_dir / "state.sqlite3"
+        if prior_teacher_state.is_file():
+            from scripts.audit_legacy_vlm_reuse import audit as audit_legacy_teacher
+            teacher_audit = audit_legacy_teacher(manifest, prior_teacher_state)
+            audit_counts = teacher_audit["counts"]
+            previous_done = audit_counts.get("done", 0)
+            reusable_done = audit_counts.get("matched_rows_with_usable_label", 0)
+            identity_conflicts = teacher_audit["key_and_hash_map_to_different_photos"]
+            print(
+                f"Legacy VLM cache preflight: {previous_done} completed, "
+                f"{reusable_done} matching source photos with available "
+                "normalized images.",
+                flush=True,
+            )
+            if identity_conflicts:
+                raise RuntimeError(
+                    f"VLM cache preflight found {identity_conflicts} conflicting "
+                    "old image IDs vs SHA256; refusing to run paid VLM requests. "
+                    "Run scripts/audit_legacy_vlm_reuse.py first."
+                )
+            if previous_done and reusable_done == 0:
+                raise RuntimeError(
+                    f"VLM cache contains {previous_done} completed labels but "
+                    "none can be tied to the active unique image manifest "
+                    "with a valid local normalized photo. "
+                    "Refusing to rerun paid VLM labelling before reconciliation. "
+                    "Run scripts/audit_legacy_vlm_reuse.py first."
+                )
 
     vlm_dataset = work_dir / "dataset_vlm.jsonl"
     swig_dataset = work_dir / "dataset_swig_corrected.jsonl"
