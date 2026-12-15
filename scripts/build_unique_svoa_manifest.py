@@ -222,6 +222,8 @@ def build(
     hash_cache_path: Path,
     teacher_state_path: Path | None = None,
 ) -> dict[str, Any]:
+    if output.resolve() == manifest.resolve() or provenance.resolve() == manifest.resolve():
+        raise ValueError("refusing to overwrite the original download manifest")
     source = load_downloaded_manifest(manifest)
     input_by_dataset = Counter(item["dataset"] for item in source)
     cache = HashCache(hash_cache_path)
@@ -279,6 +281,7 @@ def build(
     selected_by_dataset = Counter()
     hagrid_selected = Counter()
     annotated_cross_source_groups = 0
+    hagrid_gesture_conflicts: list[dict[str, Any]] = []
     grouped_for_cached = []
     for group in unsorted.values():
         group.sort(key=lambda i: (
@@ -291,6 +294,15 @@ def build(
             hagrid_selected[canonical["image_id"].split("/", 1)[0]] += 1
         if {i["dataset"] for i in group}.issuperset({"swig", "hagrid"}):
             annotated_cross_source_groups += 1
+        gestures_in_group = {
+            i["image_id"].split("/", 1)[0]
+            for i in group if i["dataset"] == "hagrid"
+        }
+        if len(gestures_in_group) > 1:
+            hagrid_gesture_conflicts.append({
+                "canonical_key": canonical["_key"],
+                "different_gestures": sorted(gestures_in_group),
+            })
         aliases = [item["_key"] for item in group[1:]]
         entry = {
             k: v for k, v in canonical.items()
@@ -328,6 +340,8 @@ def build(
         "official_image_id_dimension_conflicts": len(id_dimension_conflicts),
         "official_image_id_dimension_conflict_examples": id_dimension_conflicts[:20],
         "groups_with_both_swig_and_hagrid": annotated_cross_source_groups,
+        "groups_with_multiple_hagrid_gestures": len(hagrid_gesture_conflicts),
+        "multiple_hagrid_gestures_examples": hagrid_gesture_conflicts[:20],
         "input_by_dataset": dict(sorted(input_by_dataset.items())),
         "selected_canonical_by_dataset": dict(sorted(selected_by_dataset.items())),
         "hagrid_source_by_class": dict(sorted(hagrid_classes.items())),
@@ -335,6 +349,7 @@ def build(
         "cache_hits": cache_hits,
         "file_bytes_hashed_this_run": bytes_read,
         "unique_manifest": str(output.resolve()),
+        "report_path": str(report_path.resolve()),
         "duplicate_provenance_jsonl": str(provenance.resolve()),
         "note": "Near-duplicates, resized images and visually similar photos "
                 "with different official IDs may remain. No images were deleted.",
@@ -389,9 +404,7 @@ def main() -> int:
         print("Canonical photos per dataset:")
         for dataset, count in result["selected_canonical_by_dataset"].items():
             print(f"  {dataset}: {count}")
-        print(f"Full report: {result['unique_manifest_report_json']}" if
-              "unique_manifest_report_json" in result else
-              f"Full report: {str((args.report or work / 'unique_manifest_report.json').resolve())}")
+        print(f"Full report: {result['report_path']}")
         print(f"Unique manifest: {result['unique_manifest']}")
     return 0
 
