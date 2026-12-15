@@ -570,7 +570,7 @@ def reuse_previous_teacher_labels(
     reused_by_sha = 0
     ambiguous = 0
     changed_photo = []
-    reused_keys = set()
+    planned: list[tuple[str, sqlite3.Row, bool]] = []
 
     for item in items:
         target = db.get(item.key)
@@ -611,17 +611,29 @@ def reuse_previous_teacher_labels(
                 and previous["prompt_version"] == prompt_version
             ):
                 candidates[key] = previous
-        if isinstance(digests, list):
-            for digest in digests:
-                if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
-                    for previous in reusable_by_sha.get(digest, []):
-                        candidates[str(previous["item_key"])] = previous
+        allowed_digests = {
+            digest for digest in digests if (
+                isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+            )
+        } if isinstance(digests, list) else set()
+        for digest in allowed_digests:
+            for previous in reusable_by_sha.get(digest, []):
+                candidates[str(previous["item_key"])] = previous
 
         valid = [
             previous for previous in candidates.values()
             if previous["normalized_path"]
             and Path(str(previous["normalized_path"])).is_file()
             and all(previous[field] for field in FIELDS)
+            and (
+                # Source SHA256 is the primary positive proof; if a legacy
+                # row lacks that hash, exact validated alias ID is accepted.
+                str(previous["source_sha256"] or "").lower() in allowed_digests
+                or (
+                    not previous["source_sha256"]
+                    and str(previous["item_key"]) in alias_keys
+                )
+            )
         ]
         if not valid:
             continue
@@ -637,8 +649,22 @@ def reuse_previous_teacher_labels(
             str(previous["item_key"]),
         ))
         previous = valid[0]
+        planned.append((
+            item.key, previous, str(previous["item_key"]) in alias_keys
+        ))
+
+    # Verify everything before writing even the first recovered teacher row.
+    # No partially updated SQLite state on a discovered identity collision.
+    if changed_photo and strict_legacy_protection:
+        raise RuntimeError(
+            "existing VLM labels have mismatched source_sha256 for "
+            f"{len(changed_photo)} canonical images; example: "
+            f"{changed_photo[:5]}. Investigate before paid API calls."
+        )
+
+    for canonical_key, previous, alias_match in planned:
         db.update(
-            item.key,
+            canonical_key,
             status="done",
             original_path=previous["original_path"],
             normalized_path=previous["normalized_path"],
@@ -655,20 +681,10 @@ def reuse_previous_teacher_labels(
             prompt_version=prompt_version,
             last_error=None,
         )
-        reused_keys.add(item.key)
-        if str(previous["item_key"]) in alias_keys:
+        if alias_match:
             reused_by_alias += 1
         else:
             reused_by_sha += 1
-
-    # Check before API requests: if the underlying photo changed without an
-    # ID change, even an old status='done' must not be trusted automatically.
-    if changed_photo and strict_legacy_protection:
-        raise RuntimeError(
-            "existing VLM labels have mismatched source_sha256 for "
-            f"{len(changed_photo)} canonical images; example: "
-            f"{changed_photo[:5]}. Investigate before paid API calls."
-        )
 
     print(
         f"VLM teacher cache reconciliation: existing hash matches "
