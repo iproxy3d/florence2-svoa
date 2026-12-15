@@ -507,12 +507,17 @@ def request_svoa(client: Any, model: str, image_path: Path, max_tokens: int) -> 
     return validate_svoa(extract_json(raw)), raw
 
 
-def export_jsonl(db: StateDB, output_path: Path, work_dir: Path, model: str) -> int:
+def export_jsonl(
+    db: StateDB, output_path: Path, work_dir: Path, model: str,
+    active_keys: set[str] | None = None,
+) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_suffix(output_path.suffix + ".tmp")
     count = 0
     with temporary.open("w", encoding="utf-8", newline="\n") as output:
         for row in db.done_rows():
+            if active_keys is not None and row["item_key"] not in active_keys:
+                continue
             normalized_path = Path(row["normalized_path"])
             try:
                 image_path = normalized_path.relative_to(work_dir).as_posix()
@@ -533,6 +538,77 @@ def export_jsonl(db: StateDB, output_path: Path, work_dir: Path, model: str) -> 
             count += 1
     os.replace(temporary, output_path)
     return count
+
+
+
+def reuse_previous_teacher_labels(
+    items: list[SourceItem],
+    db: StateDB,
+    teacher_model: str,
+    prompt_version: str,
+) -> int:
+    """Reuse old VLM teacher output from an alias of the *same* photograph.
+
+    Only entries from a manifest constructed by build_unique_svoa_manifest
+    should use this option. Source-specific official corrections run *after*
+    VLM export: the SWiG/HaGRID canonical identity is retained.
+    """
+    reused = 0
+    for item in items:
+        aliases = item.metadata.get("duplicate_aliases")
+        if not isinstance(aliases, list) or not aliases:
+            continue
+        target = db.get(item.key)
+        if (
+            target["status"] == "done"
+            and target["teacher_model"] == teacher_model
+            and target["prompt_version"] == prompt_version
+        ):
+            continue
+        for key in aliases:
+            if not isinstance(key, str):
+                continue
+            try:
+                previous = db.get(key)
+            except KeyError:
+                continue
+            if (
+                previous["status"] != "done"
+                or previous["teacher_model"] != teacher_model
+                or previous["prompt_version"] != prompt_version
+                or not previous["normalized_path"]
+                or not Path(previous["normalized_path"]).is_file()
+            ):
+                continue
+            # Reuse the pre-correction teacher label, never a post-SWiG or
+            # post-HaGRID corrected action belonging to a different source.
+            db.update(
+                item.key,
+                status="done",
+                original_path=previous["original_path"],
+                normalized_path=previous["normalized_path"],
+                source_sha256=previous["source_sha256"],
+                normalized_sha256=previous["normalized_sha256"],
+                original_width=previous["original_width"],
+                original_height=previous["original_height"],
+                subject=previous["subject"],
+                action=previous["action"],
+                object=previous["object"],
+                adjuncts=previous["adjuncts"],
+                raw_response=previous["raw_response"],
+                teacher_model=teacher_model,
+                prompt_version=prompt_version,
+                last_error=None,
+            )
+            reused += 1
+            break
+    if reused:
+        print(
+            f"reused {reused} existing VLM teacher labels for canonical "
+            "photos without extra API requests",
+            flush=True,
+        )
+    return reused
 
 
 def selected_items(
@@ -608,6 +684,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--download-timeout", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true", help="cache/resize only; do not call API")
     parser.add_argument("--export-only", action="store_true", help="only rebuild dataset.jsonl")
+    parser.add_argument(
+        "--active-manifest-only", action="store_true",
+        help="export only canonical IDs from the current input manifest; "
+             "exclude obsolete duplicates still present in previous SQLite history",
+    )
+    parser.add_argument(
+        "--reuse-duplicate-labels", action="store_true",
+        help="reuse previous teacher labels for validated duplicate aliases "
+             "from the offline unique manifest (no new VLM request)",
+    )
     return parser.parse_args()
 
 
@@ -640,9 +726,12 @@ def main() -> int:
         raise SystemExit("no supported images found")
     db = StateDB(work_dir / "state.sqlite3")
     db.register(items)
+    active_keys = {item.key for item in items} if args.active_manifest_only else None
+    if args.reuse_duplicate_labels and not args.export_only:
+        reuse_previous_teacher_labels(items, db, model, PROMPT_VERSION)
 
     if args.export_only:
-        count = export_jsonl(db, output_path, work_dir, model)
+        count = export_jsonl(db, output_path, work_dir, model, active_keys)
         print(f"exported {count} rows to {output_path}")
         db.close()
         return 0
@@ -668,7 +757,7 @@ def main() -> int:
         PROMPT_VERSION,
     )
     if not queue:
-        count = export_jsonl(db, output_path, work_dir, model)
+        count = export_jsonl(db, output_path, work_dir, model, active_keys)
         print(f"nothing to process; dataset contains {count} rows")
         db.close()
         return 0
@@ -751,7 +840,7 @@ def main() -> int:
             db.update(item.key, status="failed", last_error=str(exc))
             print(f"{prefix}: failed: {exc}", file=sys.stderr)
 
-    count = export_jsonl(db, output_path, work_dir, model)
+    count = export_jsonl(db, output_path, work_dir, model, active_keys)
     db.close()
     print(f"exported {count} completed rows to {output_path}")
     return 1 if failures else 0
