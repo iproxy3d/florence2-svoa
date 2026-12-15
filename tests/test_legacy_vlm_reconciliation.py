@@ -9,6 +9,9 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import svoa
 
 from scripts.audit_legacy_vlm_reuse import audit
 from scripts.build_unique_svoa_manifest import build
@@ -169,6 +172,38 @@ class LegacyTeacherReconciliationTest(unittest.TestCase):
                 self.assertEqual(db.get(canonical.key)["status"], "pending")
             finally:
                 db.close()
+
+
+    def test_unique_all_preflight_blocks_paid_calls_on_unmatched_teacher_cache(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            download = root / "downloaded"
+            download.mkdir()
+            (download / "manifest.jsonl").write_text("{}\\n")
+            swig = download / "swig_annotations" / "SWiG_jsons"
+            swig.mkdir(parents=True)
+            for filename in ("train.json", "dev.json", "test.json",
+                             "imsitu_space.json"):
+                (swig / filename).write_text("{}")
+            (download / "hagrid_annotations").mkdir()
+            work = root / "work"
+            work.mkdir()
+            (work / "state.sqlite3").write_bytes(b"placeholder for mocked audit")
+            args = svoa.build_parser().parse_args(["prepare", "--unique-all"])
+            args.download_dir = download
+            args.work_dir = work
+            fake_report = {
+                "counts": {"done": 22300, "matched_rows_with_usable_label": 0},
+                "key_and_hash_map_to_different_photos": 0,
+            }
+            with patch.object(svoa, "run_script") as run, patch(
+                "scripts.audit_legacy_vlm_reuse.audit", return_value=fake_report
+            ):
+                with self.assertRaisesRegex(RuntimeError, "22\\,300|22300"):
+                    svoa.command_prepare(args, [])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0],
+                             "build_unique_svoa_manifest.py")
 
     def test_current_key_mapped_to_different_source_sha_is_rejected(self):
         with tempfile.TemporaryDirectory() as name:
