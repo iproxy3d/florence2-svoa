@@ -98,6 +98,38 @@ class FullManifestDedupTest(unittest.TestCase):
             self.assertEqual(report2["unique_images_for_svoa"], 3)
             self.assertEqual(report2["cache_hits"], 5)
 
+
+    def test_conflicting_hagrid_labels_for_same_photo_are_reported(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            manifest = write_source_manifest(root, [
+                ("hagrid", "like/a.jpg", b"one-photo", (24, 24)),
+                ("hagrid", "dislike/b.jpg", b"one-photo", (24, 24)),
+            ])
+            report, _ = self.make_report(root, manifest)
+            self.assertEqual(report["unique_images_for_svoa"], 1)
+            self.assertEqual(report["groups_with_multiple_hagrid_gestures"], 1)
+            self.assertEqual(
+                report["multiple_hagrid_gestures_examples"][0]["different_gestures"],
+                ["dislike", "like"],
+            )
+
+    def test_refuse_to_overwrite_original_download_manifest(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            manifest = write_source_manifest(root, [
+                ("gqa", "a", b"one-photo", (10, 10)),
+            ])
+            original = manifest.read_bytes()
+            with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                build(
+                    manifest=manifest, output=manifest,
+                    provenance=root / "aliases.jsonl",
+                    report_path=root / "report.json",
+                    hash_cache_path=root / "hashes.sqlite3",
+                )
+            self.assertEqual(manifest.read_bytes(), original)
+
     def test_similar_content_different_bytes_is_not_auto_removed(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
